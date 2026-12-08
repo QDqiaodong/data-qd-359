@@ -1,12 +1,16 @@
 """Sparse repair images with immutable checkpoints and writable forks."""
 from contextlib import closing, contextmanager
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
 
 BLOCK_SIZE = 4096
 ZERO = bytes(BLOCK_SIZE)
 MAX_READ = 1024
+PLAN_NAME_MAX = 128
+MAX_PLANS = 64
+MAX_MERGE_BLOCKS = 128
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), blocks INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS image (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, sealed INTEGER NOT NULL);
@@ -16,6 +20,31 @@ CREATE TABLE IF NOT EXISTS mapping (
     block INTEGER NOT NULL,
     digest BLOB NOT NULL REFERENCES blob(digest),
     PRIMARY KEY (image, block)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS merge_plan (
+    name TEXT PRIMARY KEY,
+    base_name TEXT NOT NULL,
+    left_name TEXT NOT NULL,
+    right_name TEXT NOT NULL,
+    base_id INTEGER NOT NULL,
+    left_id INTEGER NOT NULL,
+    right_id INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'ready', 'applied')),
+    change_count INTEGER NOT NULL,
+    conflict_count INTEGER NOT NULL,
+    target_name TEXT,
+    choices_json TEXT,
+    result_json TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS merge_block (
+    plan TEXT NOT NULL REFERENCES merge_plan(name),
+    block INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('auto', 'conflict')),
+    base_digest BLOB REFERENCES blob(digest),
+    left_digest BLOB REFERENCES blob(digest),
+    right_digest BLOB REFERENCES blob(digest),
+    resolve_digest BLOB REFERENCES blob(digest),
+    PRIMARY KEY (plan, block)
 ) WITHOUT ROWID;
 '''
 
@@ -28,6 +57,36 @@ def check_range(size, start, count):
     if (type(start) is not int or type(count) is not int or start < 0 or count < 1
             or start + count > size):
         raise ImageError('range outside image')
+
+
+def validate_name(name):
+    if type(name) is not str or not 1 <= len(name) <= 128 or '\x00' in name:
+        raise ImageError('invalid image name')
+
+
+def validate_plan_name(name):
+    if type(name) is not str or not 1 <= len(name) <= PLAN_NAME_MAX or '\x00' in name:
+        raise ImageError('invalid merge plan name')
+
+
+def canonical_choices(choices):
+    return json.dumps({str(block): choices[block] for block in sorted(choices)},
+                       sort_keys=True, separators=(',', ':'))
+
+
+def validate_choices(choices, conflict_blocks):
+    if type(choices) is not dict:
+        raise ImageError('choices must be a dictionary keyed by block number')
+    normalized = {}
+    for block, value in choices.items():
+        if type(block) is not int:
+            raise ImageError('choice keys must be block numbers')
+        if type(value) is not str or value not in ('left', 'right'):
+            raise ImageError('choice values must be "left" or "right"')
+        normalized[block] = value
+    if set(normalized) != set(conflict_blocks):
+        raise ImageError('choices must cover exactly all merge conflicts')
+    return normalized
 
 
 def image_id(conn, name):
@@ -165,3 +224,293 @@ class ImageStore:
     def read(self, name, start, count=1):
         with self.view(name) as view:
             return view.read(start, count)
+
+    def ensure_schema(self, conn):
+        """Create merge tables in a repository created by an older release."""
+        conn.executescript(SCHEMA)
+
+    @staticmethod
+    def block_digests(conn, identifier):
+        return dict(conn.execute(
+            'SELECT block, digest FROM mapping WHERE image=?', (identifier,)))
+
+    def prepare_merge(self, plan, base, left, right, *, on_event=None):
+        """Capture one consistent snapshot of base/left/right as a review plan.
+
+        The sampled block state is persisted before ``on_event('captured')`` is
+        invoked, but the plan stays non-reviewable until the callback returns.
+        Repeating the call with the same plan and input names reuses the plan;
+        binding the name to different images raises ImageError.
+        """
+        validate_plan_name(plan)
+        validate_name(base)
+        validate_name(left)
+        validate_name(right)
+        if on_event is not None and not callable(on_event):
+            raise ImageError('on_event must be callable')
+
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                existing = conn.execute('''
+                    SELECT state, base_name, left_name, right_name
+                    FROM merge_plan WHERE name=?
+                ''', (plan,)).fetchone()
+                if existing is not None:
+                    state, old_base, old_left, old_right = existing
+                    if (old_base, old_left, old_right) != (base, left, right):
+                        raise ImageError(f'plan {plan!r} is bound to different inputs')
+                    # Same binding: the captured plan is reused verbatim.  A
+                    # 'pending' row belongs to the in-flight preparation that
+                    # owns its captured callback; do not alter its state here.
+                    conn.execute('ROLLBACK')
+                    return plan
+
+                if conn.execute('SELECT count(*) FROM merge_plan').fetchone()[0] >= MAX_PLANS:
+                    raise ImageError(f'at most {MAX_PLANS} merge plans per repository')
+
+                base_id, base_sealed = image_id(conn, base)
+                left_id, left_sealed = image_id(conn, left)
+                right_id, right_sealed = image_id(conn, right)
+                if not base_sealed:
+                    raise ImageError('merge base must be a sealed image')
+                if left_sealed or right_sealed:
+                    raise ImageError('merge sources must be writable images')
+                if left_id == right_id:
+                    raise ImageError('left and right must be distinct images')
+
+                base_map = self.block_digests(conn, base_id)
+                left_map = self.block_digests(conn, left_id)
+                right_map = self.block_digests(conn, right_id)
+
+                changes = []
+                for block in sorted(set(base_map) | set(left_map) | set(right_map)):
+                    base_digest = base_map.get(block)
+                    left_digest = left_map.get(block)
+                    right_digest = right_map.get(block)
+                    left_changed = left_digest != base_digest
+                    right_changed = right_digest != base_digest
+                    if not left_changed and not right_changed:
+                        continue
+                    if left_changed and right_changed:
+                        if left_digest == right_digest:
+                            # Both sides made the same change: one adopted block.
+                            kind, resolve_digest = 'auto', left_digest
+                        else:
+                            kind, resolve_digest = 'conflict', None
+                    elif left_changed:
+                        kind, resolve_digest = 'auto', left_digest
+                    else:
+                        kind, resolve_digest = 'auto', right_digest
+                    changes.append((block, kind, base_digest, left_digest,
+                                    right_digest, resolve_digest))
+
+                if len(changes) > MAX_MERGE_BLOCKS:
+                    # Reject before inserting anything: no plan is left behind.
+                    raise ImageError(
+                        f'merge touches {len(changes)} block positions, '
+                        f'limit is {MAX_MERGE_BLOCKS}')
+
+                conflict_count = sum(1 for item in changes if item[1] == 'conflict')
+                conn.execute('''
+                    INSERT INTO merge_plan (
+                        name, base_name, left_name, right_name,
+                        base_id, left_id, right_id, state,
+                        change_count, conflict_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ''', (plan, base, left, right, base_id, left_id, right_id,
+                      len(changes), conflict_count))
+                conn.executemany('''
+                    INSERT INTO merge_block (
+                        plan, block, kind, base_digest, left_digest,
+                        right_digest, resolve_digest)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', [(plan, block, kind, bd, ld, rd, resolved)
+                      for block, kind, bd, ld, rd, resolved in changes])
+                conn.execute('COMMIT')
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+        # The capture is durable and no transaction/lock is held while the
+        # callback runs, so other processes may commit source edits meanwhile.
+        if on_event is not None:
+            on_event('captured')
+
+        with self.transaction(write=True) as ready_conn:
+            ready_conn.execute(
+                "UPDATE merge_plan SET state='ready' "
+                "WHERE name=? AND state='pending'", (plan,))
+        return plan
+
+    def _load_plan_for_review(self, conn, plan):
+        row = conn.execute('''
+            SELECT name, state FROM merge_plan WHERE name=?
+        ''', (plan,)).fetchone()
+        if row is None:
+            raise ImageError(f'unknown merge plan: {plan}')
+        return row
+
+    def merge_conflicts(self, plan):
+        """Return sorted ``(block, original, left, right)`` conflict tuples.
+
+        The three byte strings are always full 4 KiB blocks; an absent mapping
+        is reported as the implicit zero block.
+        """
+        validate_plan_name(plan)
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            _, state = self._load_plan_for_review(conn, plan)
+            if state == 'pending':
+                raise ImageError('merge plan capture has not finished')
+            rows = conn.execute('''
+                SELECT mb.block,
+                       COALESCE(b0.data, :zero),
+                       COALESCE(bl.data, :zero),
+                       COALESCE(br.data, :zero)
+                FROM merge_block AS mb
+                LEFT JOIN blob AS b0 ON b0.digest = mb.base_digest
+                LEFT JOIN blob AS bl ON bl.digest = mb.left_digest
+                LEFT JOIN blob AS br ON br.digest = mb.right_digest
+                WHERE mb.plan = :plan AND mb.kind = 'conflict'
+                ORDER BY mb.block
+            ''', {'zero': ZERO, 'plan': plan}).fetchall()
+        finally:
+            conn.close()
+        return tuple((block, original, left, right)
+                     for block, original, left, right in rows)
+
+    def apply_merge(self, plan, target, choices, *, on_event=None):
+        """Install the resolved merge onto ``target``.
+
+        Every planned change block must still hold the original base block or
+        the chosen content; otherwise the call returns
+        ``("stale", sorted drifted blocks)`` and writes nothing.  A successful
+        application is bound to target/choices and its result is replayed on
+        identical retries.
+        """
+        validate_plan_name(plan)
+        validate_name(target)
+        if on_event is not None and not callable(on_event):
+            raise ImageError('on_event must be callable')
+
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            plan_row = conn.execute('''
+                SELECT base_id, left_id, right_id, state,
+                       target_name, choices_json, result_json
+                FROM merge_plan WHERE name=?
+            ''', (plan,)).fetchone()
+            if plan_row is None:
+                raise ImageError(f'unknown merge plan: {plan}')
+            (base_id, left_id, right_id, state, bound_target,
+             bound_choices, result_json) = plan_row
+
+            target_id, target_sealed = image_id(conn, target)
+            if target_sealed:
+                raise ImageError('apply target must be a writable image')
+            if target_id == left_id or target_id == right_id:
+                raise ImageError('apply target must differ from both sources')
+
+            conflict_blocks = [row[0] for row in conn.execute(
+                "SELECT block FROM merge_block WHERE plan=? AND kind='conflict' "
+                'ORDER BY block', (plan,)).fetchall()]
+            normalized = validate_choices(choices, conflict_blocks)
+            choices_text = canonical_choices(normalized)
+
+            if state == 'applied':
+                if bound_target != target or bound_choices != choices_text:
+                    raise ImageError(
+                        'merge plan was already applied with different target or choices')
+                return tuple(json.loads(result_json))
+            if state == 'pending':
+                raise ImageError('merge plan capture has not finished')
+
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                current = conn.execute('''
+                    SELECT state, target_name, choices_json, result_json
+                    FROM merge_plan WHERE name=?
+                ''', (plan,)).fetchone()
+                if current[0] == 'applied':
+                    # A concurrent retry committed first: replay its binding.
+                    if current[1] != target or current[2] != choices_text:
+                        raise ImageError(
+                            'merge plan was already applied with different target or choices')
+                    conn.execute('ROLLBACK')
+                    return tuple(json.loads(current[3]))
+                if current[0] != 'ready':
+                    raise ImageError('merge plan capture has not finished')
+
+                plan_blocks = conn.execute('''
+                    SELECT block, kind, base_digest, left_digest,
+                           right_digest, resolve_digest
+                    FROM merge_block WHERE plan=? ORDER BY block
+                ''', (plan,)).fetchall()
+                target_map = self.block_digests(conn, target_id)
+
+                drifted = []
+                staged = []
+                for block, kind, base_digest, left_digest, right_digest, resolved in plan_blocks:
+                    if kind == 'conflict':
+                        chosen_digest = left_digest if normalized[block] == 'left' else right_digest
+                    else:
+                        chosen_digest = resolved
+                    target_digest = target_map.get(block)
+                    if target_digest != base_digest and target_digest != chosen_digest:
+                        drifted.append(block)
+                    staged.append((block, chosen_digest, target_digest))
+
+                if drifted:
+                    # Validation failure: nothing is written and the plan stays
+                    # ready so the caller can adjust choices or target state.
+                    conn.execute('ROLLBACK')
+                    return ('stale', tuple(sorted(drifted)))
+
+                changed_blocks = 0
+                for block, chosen_digest, target_digest in staged:
+                    if target_digest != chosen_digest:
+                        changed_blocks += 1
+                    if chosen_digest is None:
+                        conn.execute(
+                            'DELETE FROM mapping WHERE image=? AND block=?',
+                            (target_id, block))
+                    else:
+                        conn.execute('''
+                            INSERT INTO mapping (image, block, digest)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(image, block) DO UPDATE SET
+                                digest = excluded.digest
+                        ''', (target_id, block, chosen_digest))
+
+                result = ['applied', changed_blocks]
+                conn.execute('''
+                    UPDATE merge_plan
+                    SET state='applied', target_name=?, choices_json=?, result_json=?
+                    WHERE name=?
+                ''', (target, choices_text, json.dumps(result), plan))
+
+                # Writes are staged but the transaction is not committed yet:
+                # new readers still observe the complete old target.
+                if on_event is not None:
+                    on_event('before_commit')
+                conn.execute('COMMIT')
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+        # The commit (and the apply binding) is durable; new readers see the
+        # complete result before this callback returns.
+        if on_event is not None:
+            on_event('committed')
+        return ('applied', changed_blocks)
