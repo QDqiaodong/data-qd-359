@@ -44,6 +44,7 @@ the same job resumes after the repair.
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
+python3 -B acceptance_replica.py
 ```
 
 The demo interrupts a real process after uncommitted pages reach the WAL. Reopening shows `AAAA`. A new commit changes only the repair fork to `RRRR`, the checkpoint retains `AAAA` and a discarded block reads `00000000` in hex.
@@ -143,4 +144,55 @@ keep working throughout. `test_exchange.py` and the standalone
 `acceptance_exchange.py` exercise the full scenario including the
 36 MiB budget, miswrite/truncate pinpointing, the paused-install
 subprocess edit, the same-name race and replenish-and-retry.
+
+## Incremental replica handoff
+
+`start_replica` / `replica_batch` / `finish_replica` / `receive_replica` /
+`replica_read` / `promote_replica`.
+
+Two repair stations that already share a sealed base can hand a writable
+repair branch over one commit batch at a time. Each repository registers
+at most one path with `ImageStore.start_replica(stream, base, image,
+*, primary)`; `base` is the shared sealed image, `image` is the new name
+of the branch (`primary=True`) or the new name reserved for the receiving
+image (`primary=False`). Names follow the usual rule and the geometry is
+at most 65,536 blocks. The primary branch is an ordinary writable image
+until `finish_replica` seals it; the receiver's target name is not
+readable and cannot be claimed by another writer until promotion.
+
+Every primary edit commit that changes final block bytes is one numbered
+batch (sequence 1, contiguous, at most 128 batches, at most eight
+positions each; `discard` and zero writes count, rolled-back and
+net-unchanged commits do not). A commit touching more than eight
+positions, or one past batch 128, is rejected whole. `replica_batch(
+stream, seq)` returns the repeatable `bytes` payload (at most 40 KiB).
+`finish_replica(stream)` stops the branch and returns a repeatable
+receipt `bytes` (at most 8 KiB) binding the complete batch sequence;
+afterwards the branch is read-only and `apply_merge` targeting it raises
+`ImageError`.
+
+`receive_replica(stream, batch)` accepts batches out of order or
+repeatedly and returns the contiguous prefix's last sequence (0 when
+empty); accepted batches survive a reopen and exact duplicates change
+nothing. A same-sequence batch with different bytes, a batch of another
+path or one built on a different base raises `ImageError`, leaving the
+held batches and visible content unchanged. `replica_read(stream, start,
+count)` follows ordinary block ranges and returns `(prefix_seq,
+block_bytes)`: batches beyond a gap may be held but the bytes delivered
+are always those of the contiguous prefix. Other images in the repository
+keep reading and writing while the receiver waits for a missing batch.
+
+`promote_replica(stream, receipt)` makes the target image usable by
+ordinary `read()`, `view()` and `edit()` in one transaction, but only
+when the receipt belongs to this path, matches the received batches and
+every batch from the base through the final one is present. A gap raises
+`ImageError` containing `missing batch`, the target stays unavailable and
+the received batches are kept. A wrong receipt raises `ImageError`.
+Promotion is durable; replaying the same receipt or re-receiving the
+original batches returns the same final batch number and preserves local
+edits. Promotion keeps the base plus a small delta rather than copying
+every base block: with a 65,536-block fully mapped base and up to four
+final changed blocks, the receiver repository and its temp files grow by
+well under 2 MiB (measured while an old base `view()` stays open).
+
 

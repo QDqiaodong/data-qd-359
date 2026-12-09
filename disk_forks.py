@@ -78,6 +78,28 @@ PUMP_FRAME_BUDGET_PER_PASS = 256
 # identically for this workload and keeps the service inside its RSS
 # budget.
 STREAM_DB_CACHE_KIB = -128
+
+# ----------------------------------------------------------------------
+# Incremental replica handoff (start_replica / replica_batch /
+# replica_read / finish_replica / receive_replica / promote_replica).
+#
+# The primary station opens a writable branch off an already sealed base
+# image.  Its successful edits are numbered batches starting at 1; a batch
+# is emitted only by a commit that actually changed final block bytes.
+# The secondary station stores each received batch (possibly out of order)
+# and can serve/read the contiguous prefix it holds; promotion makes the
+# target image an ordinary writable image in one transaction.
+# ----------------------------------------------------------------------
+REPLICA_MAX_BLOCKS = 65536
+REPLICA_MAX_BATCHES = 128
+REPLICA_MAX_BATCH_BLOCKS = 8
+REPLICA_BATCH_MAX_BYTES = 40 * 1024
+REPLICA_RECEIPT_MAX_BYTES = 8 * 1024
+REPLICA_MAGIC = b'IMGREPL'
+REPLICA_BATCH_FORMAT_VERSION = 1
+REPLICA_RECEIPT_FORMAT_VERSION = 1
+assert len(REPLICA_MAGIC) == 7
+
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), blocks INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS image (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, sealed INTEGER NOT NULL);
@@ -121,6 +143,54 @@ CREATE TABLE IF NOT EXISTS copy_job (
     snapshot_id INTEGER NOT NULL REFERENCES image(id),
     confirmed INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active', 'done'))
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_primary (
+    stream TEXT PRIMARY KEY,
+    base_name TEXT NOT NULL,
+    base_id INTEGER NOT NULL,
+    base_fingerprint BLOB NOT NULL,
+    image_name TEXT NOT NULL,
+    image_id INTEGER NOT NULL,
+    geometry INTEGER NOT NULL,
+    next_seq INTEGER NOT NULL DEFAULT 1,
+    closed INTEGER NOT NULL DEFAULT 0,
+    receipt BLOB
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_batch (
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    digest BLOB NOT NULL,
+    PRIMARY KEY (stream, seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_secondary (
+    stream TEXT PRIMARY KEY,
+    base_name TEXT NOT NULL,
+    base_fingerprint BLOB NOT NULL,
+    base_id INTEGER NOT NULL,
+    image_name TEXT NOT NULL,
+    image_id INTEGER NOT NULL,
+    geometry INTEGER NOT NULL,
+    promoted_seq INTEGER,
+    promoted_digest BLOB
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replica_received (
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    digest BLOB NOT NULL,
+    PRIMARY KEY (stream, seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS image_layer (
+    image INTEGER PRIMARY KEY REFERENCES image(id),
+    base INTEGER NOT NULL REFERENCES image(id),
+    stream TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS image_layer_delta (
+    image INTEGER NOT NULL REFERENCES image(id),
+    block INTEGER NOT NULL,
+    digest BLOB,
+    PRIMARY KEY (image, block)
 ) WITHOUT ROWID;
 '''
 
@@ -220,7 +290,12 @@ def validate_choices(choices, conflict_blocks):
 
 
 def image_id(conn, name):
-    found = conn.execute('SELECT id, sealed FROM image WHERE name=?', (name,)).fetchone()
+    found = conn.execute('''
+        SELECT id, sealed FROM image
+        WHERE name=? AND id NOT IN
+            (SELECT image_id FROM replica_secondary
+             WHERE promoted_seq IS NULL)
+    ''', (name,)).fetchone()
     if found is None:
         raise ImageError(f'unknown image: {name}')
     return found
@@ -291,12 +366,272 @@ def block_checksum_error():
     return ImageError('block checksum mismatch: stored payload is corrupt')
 
 
+# ----------------------------------------------------------------------
+# Replica handoff support: base fingerprint and batch/receipt codecs.
+#
+# A replica batch is a self-describing bytes object (at most 40 KiB):
+#   magic 7s b'IMGREPL', version B, seq I (1..128), block_count B (1..8),
+#   stream_len B, stream UTF-8, image_len B, image UTF-8, geometry I,
+#   base_fingerprint 32s,
+#   then per changed block: block I (ascending), kind B (0 zero / 1 data),
+#   and for kind 1 a 32-byte content digest plus the 4096-byte block payload.
+# A receipt binds a stream, its source image and its complete batch
+# sequence (last sequence, last batch digest, base fingerprint, geometry):
+#   magic 7s, version B, stream_len B, stream, image_len B, image,
+#   geometry I, base_fingerprint 32s, final_seq I, final_digest 32s.
+# ----------------------------------------------------------------------
+_REPLICA_U8 = struct.Struct('>B')
+_REPLICA_U32 = struct.Struct('>I')
+
+
+def replica_base_fingerprint(conn, base_id, geometry):
+    """Return a stable identity for the sealed base's current mappings."""
+    rows = conn.execute(
+        'SELECT block, digest FROM mapping WHERE image=? ORDER BY block',
+        (base_id,)).fetchall()
+    digest = hashlib.sha256()
+    digest.update(REPLICA_MAGIC)
+    digest.update(_REPLICA_U32.pack(geometry))
+    for block, content in rows:
+        digest.update(_REPLICA_U32.pack(block))
+        digest.update(content)
+    return digest.digest()
+
+
+def _encode_replica_batch(stream, image_name, geometry, base_fingerprint,
+                          seq, changes):
+    if len(changes) > REPLICA_MAX_BATCH_BLOCKS:
+        raise ImageError(
+            f'replica batch changes {len(changes)} blocks, limit is '
+            f'{REPLICA_MAX_BATCH_BLOCKS}')
+    out = bytearray()
+    out += REPLICA_MAGIC
+    out += _REPLICA_U8.pack(REPLICA_BATCH_FORMAT_VERSION)
+    out += _REPLICA_U32.pack(seq)
+    out += _REPLICA_U8.pack(len(changes))
+    name_bytes = stream.encode('utf-8')
+    if len(name_bytes) > 255:
+        raise ImageError('replica stream name is too long to encode')
+    out += _REPLICA_U8.pack(len(name_bytes))
+    out += name_bytes
+    image_bytes = image_name.encode('utf-8')
+    if len(image_bytes) > 255:
+        raise ImageError('replica image name is too long to encode')
+    out += _REPLICA_U8.pack(len(image_bytes))
+    out += image_bytes
+    out += _REPLICA_U32.pack(geometry)
+    out += base_fingerprint
+    for block, digest, data in changes:
+        out += _REPLICA_U32.pack(block)
+        if digest is None:
+            out += _REPLICA_U8.pack(0)
+        else:
+            out += _REPLICA_U8.pack(1)
+            out += digest
+            out += data
+    if len(out) > REPLICA_BATCH_MAX_BYTES:
+        raise ImageError(
+            f'replica batch exceeds {REPLICA_BATCH_MAX_BYTES} bytes')
+    return bytes(out)
+
+
+def _decode_replica_batch(payload):
+    """Parse a batch into (stream, image, geometry, fingerprint, seq, changes).
+
+    ``changes`` is a list of ``(block, digest | None, data | None)`` in
+    ascending block order.  Any structural problem raises ImageError.
+    """
+    if not isinstance(payload, bytes) or len(payload) > REPLICA_BATCH_MAX_BYTES:
+        raise ImageError('invalid replica batch')
+    if len(payload) < len(REPLICA_MAGIC) + 6:
+        raise ImageError('invalid replica batch')
+    if payload[:len(REPLICA_MAGIC)] != REPLICA_MAGIC:
+        raise ImageError('invalid replica batch')
+    cursor = len(REPLICA_MAGIC)
+    try:
+        version = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+        cursor += 1
+        if version != REPLICA_BATCH_FORMAT_VERSION:
+            raise ImageError('invalid replica batch version')
+        seq = _REPLICA_U32.unpack(payload[cursor:cursor + 4])[0]
+        cursor += 4
+        if not 1 <= seq <= REPLICA_MAX_BATCHES:
+            raise ImageError('invalid replica batch sequence')
+        count = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+        cursor += 1
+        if not 1 <= count <= REPLICA_MAX_BATCH_BLOCKS:
+            raise ImageError('invalid replica batch')
+        stream_len = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+        cursor += 1
+        if cursor + stream_len > len(payload):
+            raise ImageError('invalid replica batch')
+        stream = payload[cursor:cursor + stream_len].decode('utf-8')
+        cursor += stream_len
+        if not 1 <= len(stream) <= 128 or '\x00' in stream:
+            raise ImageError('invalid replica batch')
+        image_len = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+        cursor += 1
+        if cursor + image_len > len(payload):
+            raise ImageError('invalid replica batch')
+        image = payload[cursor:cursor + image_len].decode('utf-8')
+        cursor += image_len
+        if not 1 <= len(image) <= 128 or '\x00' in image:
+            raise ImageError('invalid replica batch')
+        if cursor + 4 + DIGEST_SIZE > len(payload):
+            raise ImageError('invalid replica batch')
+        geometry = _REPLICA_U32.unpack(payload[cursor:cursor + 4])[0]
+        cursor += 4
+        if not 1 <= geometry <= REPLICA_MAX_BLOCKS:
+            raise ImageError('invalid replica batch geometry')
+        fingerprint = payload[cursor:cursor + DIGEST_SIZE]
+        cursor += DIGEST_SIZE
+        changes = []
+        previous = -1
+        for _ in range(count):
+            if cursor + 5 > len(payload):
+                raise ImageError('invalid replica batch')
+            block = _REPLICA_U32.unpack(payload[cursor:cursor + 4])[0]
+            cursor += 4
+            kind = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+            cursor += 1
+            if not 0 <= block < geometry or block <= previous:
+                raise ImageError('invalid replica batch')
+            previous = block
+            if kind == 0:
+                changes.append((block, None, None))
+            elif kind == 1:
+                chunk = payload[cursor:cursor + DIGEST_SIZE + BLOCK_SIZE]
+                if len(chunk) != DIGEST_SIZE + BLOCK_SIZE:
+                    raise ImageError('invalid replica batch')
+                content = chunk[:DIGEST_SIZE]
+                data = chunk[DIGEST_SIZE:]
+                if digest_of(data) != content or data == ZERO:
+                    raise ImageError('invalid replica batch content')
+                cursor += DIGEST_SIZE + BLOCK_SIZE
+                changes.append((block, content, data))
+            else:
+                raise ImageError('invalid replica batch')
+        if cursor != len(payload):
+            raise ImageError('invalid replica batch')
+    except (struct.error, IndexError, UnicodeDecodeError) as exc:
+        raise ImageError('invalid replica batch') from exc
+    return stream, image, geometry, fingerprint, seq, changes
+
+
+def _encode_replica_receipt(stream, image_name, geometry, base_fingerprint,
+                            final_seq, final_digest):
+    out = bytearray()
+    out += REPLICA_MAGIC
+    out += _REPLICA_U8.pack(REPLICA_RECEIPT_FORMAT_VERSION)
+    name_bytes = stream.encode('utf-8')
+    out += _REPLICA_U8.pack(len(name_bytes))
+    out += name_bytes
+    image_bytes = image_name.encode('utf-8')
+    out += _REPLICA_U8.pack(len(image_bytes))
+    out += image_bytes
+    out += _REPLICA_U32.pack(geometry)
+    out += base_fingerprint
+    out += _REPLICA_U32.pack(final_seq)
+    out += final_digest
+    return bytes(out)
+
+
+def _decode_replica_receipt(payload):
+    if not isinstance(payload, bytes) or len(payload) > REPLICA_RECEIPT_MAX_BYTES:
+        raise ImageError('invalid replica receipt')
+    if len(payload) < len(REPLICA_MAGIC) + 2:
+        raise ImageError('invalid replica receipt')
+    if payload[:len(REPLICA_MAGIC)] != REPLICA_MAGIC:
+        raise ImageError('invalid replica receipt')
+    cursor = len(REPLICA_MAGIC)
+    version = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+    cursor += 1
+    if version != REPLICA_RECEIPT_FORMAT_VERSION:
+        raise ImageError('invalid replica receipt')
+    stream_len = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+    cursor += 1
+    if cursor + stream_len > len(payload):
+        raise ImageError('invalid replica receipt')
+    stream_bytes = payload[cursor:cursor + stream_len]
+    cursor += stream_len
+    try:
+        stream = stream_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ImageError('invalid replica receipt') from exc
+    if not 1 <= len(stream) <= 128:
+        raise ImageError('invalid replica receipt')
+    if cursor + 1 > len(payload):
+        raise ImageError('invalid replica receipt')
+    image_len = _REPLICA_U8.unpack(payload[cursor:cursor + 1])[0]
+    cursor += 1
+    if cursor + image_len > len(payload):
+        raise ImageError('invalid replica receipt')
+    image_bytes = payload[cursor:cursor + image_len]
+    cursor += image_len
+    try:
+        image = image_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ImageError('invalid replica receipt') from exc
+    if not 1 <= len(image) <= 128:
+        raise ImageError('invalid replica receipt')
+    if cursor + 4 + DIGEST_SIZE + 4 + DIGEST_SIZE > len(payload):
+        raise ImageError('invalid replica receipt')
+    geometry = _REPLICA_U32.unpack(payload[cursor:cursor + 4])[0]
+    cursor += 4
+    fingerprint = payload[cursor:cursor + DIGEST_SIZE]
+    cursor += DIGEST_SIZE
+    final_seq = _REPLICA_U32.unpack(payload[cursor:cursor + 4])[0]
+    cursor += 4
+    final_digest = payload[cursor:cursor + DIGEST_SIZE]
+    cursor += DIGEST_SIZE
+    if (cursor != len(payload) or not 1 <= geometry <= REPLICA_MAX_BLOCKS
+            or not 0 <= final_seq <= REPLICA_MAX_BATCHES
+            or len(fingerprint) != DIGEST_SIZE
+            or len(final_digest) != DIGEST_SIZE):
+        raise ImageError('invalid replica receipt')
+    return (stream, image, geometry, fingerprint, final_seq, final_digest)
+
+
+def _replica_layer_base(conn, image):
+    row = conn.execute(
+        'SELECT base FROM image_layer WHERE image=?', (image,)).fetchone()
+    if row is None:
+        raise ImageError('image is not a layered replica image')
+    return row[0]
+
+
+def _replica_apply_to_layer(conn, image, changes):
+    """Apply one decoded batch to a layered image's delta."""
+    for block, digest, data in changes:
+        if digest is None:
+            conn.execute(
+                'INSERT INTO image_layer_delta(image, block, digest) '
+                'VALUES (?,?,NULL) ON CONFLICT(image, block) DO UPDATE SET '
+                'digest=NULL', (image, block))
+        else:
+            conn.execute(
+                'INSERT OR IGNORE INTO blob(digest, data) VALUES (?,?)',
+                (digest, data))
+            conn.execute(
+                'INSERT INTO image_layer_delta(image, block, digest) '
+                'VALUES (?,?,?) ON CONFLICT(image, block) DO UPDATE SET '
+                'digest=excluded.digest', (image, block, digest))
+
+
 def new_image(conn, name, sealed):
     if type(name) is not str or not 1 <= len(name) <= 128 or '\x00' in name:
         raise ImageError('invalid image name')
+    occupied = conn.execute(
+        'SELECT 1 FROM image WHERE name=? AND id NOT IN '
+        '(SELECT image_id FROM replica_secondary WHERE promoted_seq IS NULL)',
+        (name,)).fetchone()
+    if occupied is not None:
+        raise ImageError(f'image already exists: {name}')
     try:
         return conn.execute('INSERT INTO image(name,sealed) VALUES (?,?)', (name, sealed)).lastrowid
     except sqlite3.IntegrityError as exc:
+        # A hidden replica name lives in `image` (its visible name is
+        # reserved); never let a regular creator take it over.
         raise ImageError(f'image already exists: {name}') from exc
 
 
@@ -404,22 +739,69 @@ def atomic_write_guard(target, payload):
 
 
 class Reader:
-    def __init__(self, conn, identifier, size):
+    def __init__(self, conn, identifier, size, *, layered=False):
         self.conn, self.identifier, self.size = conn, identifier, size
+        self.layered = layered
+        self._delta = {}
+
+    def _effective(self, start, count):
+        """Effective ``{block: digest}`` of ``[start, start + count)``."""
+        result = {}
+        if self.layered:
+            base = _replica_layer_base(self.conn, self.identifier)
+            for block, digest in self.conn.execute(
+                    'SELECT block, digest FROM mapping WHERE image=? '
+                    'AND block>=? AND block<?',
+                    (base, start, start + count)):
+                result[block] = digest
+            for block, digest in self.conn.execute(
+                    'SELECT block, digest FROM image_layer_delta WHERE image=? '
+                    'AND block>=? AND block<?',
+                    (self.identifier, start, start + count)):
+                if digest is None:
+                    result.pop(block, None)
+                else:
+                    result[block] = digest
+        else:
+            for block, digest in self.conn.execute(
+                    'SELECT block, digest FROM mapping WHERE image=? '
+                    'AND block>=? AND block<?',
+                    (self.identifier, start, start + count)):
+                result[block] = digest
+        # Pending writes of an open editor overlay the persisted state.
+        for block, digest in self._delta.items():
+            if not start <= block < start + count:
+                continue
+            if digest is None:
+                result.pop(block, None)
+            else:
+                result[block] = digest
+        return result
 
     def read(self, start, count):
         check_range(self.size, start, count)
         if count > MAX_READ:
             raise ImageError('read exceeds block limit')
         data = bytearray(count * BLOCK_SIZE)
-        # LEFT JOIN keeps a mapping whose content row vanished visible: that
-        # is corruption (the identity exists but its payload does not), while
-        # an absent mapping row remains a genuine implicit zero block.
-        for block, digest, contents in self.conn.execute('''
-            SELECT block, mapping.digest, blob.data
-            FROM mapping LEFT JOIN blob USING(digest)
-            WHERE image=? AND block>=? AND block<?
-            ''', (self.identifier, start, start + count)):
+        if not self.layered and not self._delta:
+            # Fast plain path: one join over the mapping range.  LEFT JOIN
+            # keeps a mapping whose content row vanished visible: that is
+            # corruption (the identity exists but its payload does not),
+            # while an absent mapping row is still an implicit zero block.
+            for block, digest, contents in self.conn.execute('''
+                SELECT block, mapping.digest, blob.data
+                FROM mapping LEFT JOIN blob USING(digest)
+                WHERE image=? AND block>=? AND block<?
+                ''', (self.identifier, start, start + count)):
+                verify_payload(digest, contents)
+                offset = (block - start) * BLOCK_SIZE
+                data[offset:offset + BLOCK_SIZE] = contents
+            return bytes(data)
+        effective = self._effective(start, count)
+        for block, digest in effective.items():
+            row = self.conn.execute(
+                'SELECT data FROM blob WHERE digest=?', (digest,)).fetchone()
+            contents = row[0] if row is not None else None
             verify_payload(digest, contents)
             offset = (block - start) * BLOCK_SIZE
             data[offset:offset + BLOCK_SIZE] = contents
@@ -440,6 +822,9 @@ class Editor(Reader):
             previous, = self.conn.execute('SELECT data FROM blob WHERE digest=?', (digest,)).fetchone()
             if previous != data:
                 raise ImageError('block digest collision')
+        if self.layered:
+            self._delta[block] = digest
+            return
         self.conn.execute('''
             INSERT INTO mapping VALUES (?,?,?)
             ON CONFLICT(image,block) DO UPDATE SET digest=excluded.digest
@@ -447,8 +832,87 @@ class Editor(Reader):
 
     def discard(self, start, count):
         check_range(self.size, start, count)
+        if self.layered:
+            for block in range(start, start + count):
+                self._delta[block] = None
+            return
         self.conn.execute('DELETE FROM mapping WHERE image=? AND block>=? AND block<?',
                           (self.identifier, start, start + count))
+
+class ReplicaEditor(Editor):
+    """Editor for a primary replica branch layered over a sealed base.
+
+    Writes and discards only touch the branch's delta rows, so the base
+    stays byte-for-byte frozen (its fingerprint is the shared starting
+    point the secondary verifies).  The editor remembers the effective
+    pre-edit digest of every block it touches so a commit can tell which
+    final block bytes actually changed.
+    """
+
+    def __init__(self, conn, identifier, base, geometry):
+        super().__init__(conn, identifier, geometry, layered=True)
+        self.base = base
+        self._before = {}
+        self._current = {}
+
+    def _effective_digest(self, block):
+        row = self.conn.execute(
+            'SELECT digest FROM image_layer_delta WHERE image=? AND block=?',
+            (self.identifier, block)).fetchone()
+        if row is not None:
+            return row[0]
+        row = self.conn.execute(
+            'SELECT digest FROM mapping WHERE image=? AND block=?',
+            (self.base, block)).fetchone()
+        return row[0] if row is not None else None
+
+    def _set_delta(self, block, digest):
+        if block not in self._before:
+            self._before[block] = self._effective_digest(block)
+        self._current[block] = digest
+        self.conn.execute(
+            'INSERT INTO image_layer_delta(image, block, digest) '
+            'VALUES (?,?,?) ON CONFLICT(image, block) DO UPDATE SET '
+            'digest=excluded.digest', (self.identifier, block, digest))
+
+    def write(self, block, data):
+        check_range(self.size, block, 1)
+        if not isinstance(data, bytes) or len(data) != BLOCK_SIZE:
+            raise ImageError('write requires exactly one block of bytes')
+        if data == ZERO:
+            self.discard(block, 1)
+            return
+        digest = hashlib.sha256(data).digest()
+        inserted = self.conn.execute(
+            'INSERT OR IGNORE INTO blob VALUES (?,?)', (digest, data))
+        if not inserted.rowcount:
+            previous, = self.conn.execute(
+                'SELECT data FROM blob WHERE digest=?',
+                (digest,)).fetchone()
+            if previous != data:
+                raise ImageError('block digest collision')
+        self._set_delta(block, digest)
+
+    def discard(self, start, count):
+        check_range(self.size, start, count)
+        for block in range(start, start + count):
+            self._set_delta(block, None)
+
+    def changes(self):
+        """Return ``(block, digest | None, data | None)`` that differed."""
+        result = []
+        for block in sorted(self._current):
+            after = self._current[block]
+            if after == self._before.get(block):
+                continue
+            data = None
+            if after is not None:
+                row = self.conn.execute(
+                    'SELECT data FROM blob WHERE digest=?',
+                    (after,)).fetchone()
+                data = row[0]
+            result.append((block, after, data))
+        return result
 
 
 class ImageStore:
@@ -501,8 +965,29 @@ class ImageStore:
             if not sealed and not is_sealed:
                 raise ImageError('a writable fork requires a sealed source')
             child = new_image(conn, name, sealed)
-            conn.execute('INSERT INTO mapping SELECT ?, block, digest FROM mapping WHERE image=?',
-                         (child, parent))
+            layer = conn.execute(
+                'SELECT base FROM image_layer WHERE image=?',
+                (parent,)).fetchone()
+            if layer is not None:
+                # Copy the effective (base + delta) mapping without
+                # touching the parent's own rows: start from the base,
+                # drop every overridden/removed delta position, then add
+                # the surviving overrides.
+                conn.execute(
+                    'INSERT INTO mapping SELECT ?, block, digest FROM mapping '
+                    'WHERE image=?', (child, layer[0]))
+                conn.execute(
+                    'DELETE FROM mapping WHERE image=? AND block IN '
+                    '(SELECT block FROM image_layer_delta WHERE image=?)',
+                    (child, parent))
+                conn.execute(
+                    'INSERT INTO mapping SELECT ?, block, digest '
+                    'FROM image_layer_delta WHERE image=? '
+                    'AND digest IS NOT NULL', (child, parent))
+            else:
+                conn.execute(
+                    'INSERT INTO mapping SELECT ?, block, digest FROM mapping '
+                    'WHERE image=?', (child, parent))
 
     def checkpoint(self, source, name):
         self.derive(source, name, sealed=True)
@@ -514,7 +999,11 @@ class ImageStore:
     def view(self, name):
         with self.transaction() as conn:
             identifier, _ = image_id(conn, name)
-            yield Reader(conn, identifier, self.geometry(conn))
+            layered = conn.execute(
+                'SELECT 1 FROM image_layer WHERE image=?',
+                (identifier,)).fetchone() is not None
+            yield Reader(conn, identifier, self.geometry(conn),
+                         layered=layered)
 
     @contextmanager
     def edit(self, name):
@@ -522,11 +1011,529 @@ class ImageStore:
             identifier, sealed = image_id(conn, name)
             if sealed:
                 raise ImageError('checkpoint is read only')
-            yield Editor(conn, identifier, self.geometry(conn))
+            primary = conn.execute(
+                'SELECT stream, base_id, geometry, image_name, next_seq, '
+                'closed FROM replica_primary WHERE image_id=?',
+                (identifier,)).fetchone()
+            if primary is not None:
+                stream, base_id, geometry, image_name, next_seq, closed = primary
+                if closed:
+                    raise ImageError('replica branch is finished and read only')
+                editor = ReplicaEditor(conn, identifier, base_id, geometry)
+                try:
+                    yield editor
+                except BaseException:
+                    raise
+                else:
+                    self._commit_primary(conn, stream, identifier, geometry,
+                                         image_name, next_seq, editor)
+                return
+            layered = conn.execute(
+                'SELECT base FROM image_layer WHERE image=?',
+                (identifier,)).fetchone()
+            editor = Editor(conn, identifier, self.geometry(conn),
+                            layered=layered is not None)
+            try:
+                yield editor
+            except BaseException:
+                raise
+            else:
+                if layered is not None:
+                    changes = []
+                    for block, digest in editor._delta.items():
+                        if digest is None:
+                            changes.append((block, None, None))
+                        else:
+                            row = conn.execute(
+                                'SELECT data FROM blob WHERE digest=?',
+                                (digest,)).fetchone()
+                            changes.append((block, digest, row[0]))
+                    _replica_apply_to_layer(conn, identifier, changes)
 
     def read(self, name, start, count=1):
         with self.view(name) as view:
             return view.read(start, count)
+
+    # ------------------------------------------------------------------
+    # Incremental replica handoff
+    # ------------------------------------------------------------------
+
+    def _primary_row(self, conn, stream):
+        return conn.execute(
+            'SELECT stream, base_name, base_id, base_fingerprint, image_name,'
+            ' image_id, geometry, next_seq, closed, receipt '
+            'FROM replica_primary WHERE stream=?', (stream,)).fetchone()
+
+    def _commit_primary(self, conn, stream, identifier, geometry,
+                        image_name, next_seq, editor):
+        changes = editor.changes()
+        if not changes:
+            return
+        if len(changes) > REPLICA_MAX_BATCH_BLOCKS:
+            raise ImageError(
+                f'replica batch changes {len(changes)} block positions, '
+                f'limit is {REPLICA_MAX_BATCH_BLOCKS}')
+        if next_seq > REPLICA_MAX_BATCHES:
+            raise ImageError(
+                f'replica handoff already used {REPLICA_MAX_BATCHES} batches')
+        row = self._primary_row(conn, stream)
+        fingerprint = row[3]
+        payload = _encode_replica_batch(
+            stream, image_name, geometry, fingerprint, next_seq, changes)
+        conn.execute(
+            'INSERT INTO replica_batch(stream, seq, payload, digest) '
+            'VALUES (?,?,?,?)',
+            (stream, next_seq, payload, digest_of(payload)))
+        conn.execute(
+            'UPDATE replica_primary SET next_seq=next_seq+1 WHERE stream=?',
+            (stream,))
+
+    def start_replica(self, stream, base, image, *, primary):
+        """Register one replica handoff path in this repository.
+
+        ``stream`` names the handoff (a writable branch is opened at the
+        primary; a hidden receiving image is reserved at the secondary).
+        ``base`` is an already sealed image; ``image`` is the new name of
+        the handoff.  ``primary=True`` opens a writable branch that can be
+        edited while ``primary=False`` reserves the receiving image.  At
+        most one path per stream per repository.  Repeating an identical
+        call replays the original registration.
+        """
+        validate_name(stream)
+        validate_name(base)
+        validate_name(image)
+        if type(primary) is not bool:
+            raise ImageError('primary must be a boolean')
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._primary_row(conn, stream)
+                if existing is not None:
+                    (old_base_name, old_base_id, _fingerprint, old_image,
+                     old_image_id, old_geometry, _next, _closed,
+                     _receipt) = (existing[1], existing[2], existing[3],
+                                  existing[4], existing[5], existing[6],
+                                  existing[7], existing[8], existing[9])
+                    if (old_base_name, old_image) != (base, image):
+                        raise ImageError(
+                            f'replica stream {stream!r} is bound to '
+                            f'{old_base_name!r}/{old_image!r}')
+                    conn.execute('ROLLBACK')
+                    return
+                secondary = conn.execute(
+                    'SELECT base_name, image_name FROM replica_secondary '
+                    'WHERE stream=?', (stream,)).fetchone()
+                if secondary is not None:
+                    if tuple(secondary) != (base, image):
+                        raise ImageError(
+                            f'replica stream {stream!r} is bound to '
+                            f'{secondary[0]!r}/{secondary[1]!r} on the '
+                            f'receiving station')
+                    conn.execute('ROLLBACK')
+                    return
+                registered = conn.execute(
+                    'SELECT count(*) FROM replica_primary').fetchone()[0] + \
+                    conn.execute(
+                        'SELECT count(*) FROM replica_secondary').fetchone()[0]
+                if registered:
+                    raise ImageError(
+                        'each repository registers at most one replica path')
+
+                geometry = self.geometry(conn)
+                if not 1 <= geometry <= REPLICA_MAX_BLOCKS:
+                    raise ImageError(
+                        f'replica handoff supports 1..{REPLICA_MAX_BLOCKS} '
+                        f'4 KiB blocks; repository geometry is {geometry}')
+                base_id, base_sealed = self._visible_image(conn, base)
+                if not base_sealed:
+                    raise ImageError('replica base must be a sealed image')
+                fingerprint = replica_base_fingerprint(conn, base_id, geometry)
+
+                image_id_new = self._hidden_image(conn, image)
+                if primary:
+                    conn.execute(
+                        'INSERT INTO image_layer(image, base) VALUES (?,?)',
+                        (image_id_new, base_id))
+                    # The primary branch is an ordinary writable image at
+                    # this station until finish_replica seals it.
+                    conn.execute('UPDATE image SET sealed=0 WHERE id=?',
+                                 (image_id_new,))
+                    conn.execute('''
+                        INSERT INTO replica_primary
+                            (stream, base_name, base_id, base_fingerprint,
+                             image_name, image_id, geometry, next_seq, closed)
+                        VALUES (?,?,?,?,?,?,?,1,0)
+                    ''', (stream, base, base_id, fingerprint, image,
+                          image_id_new, geometry))
+                else:
+                    conn.execute(
+                        'INSERT INTO image_layer(image, base, stream) '
+                        'VALUES (?,?,?)', (image_id_new, base_id, stream))
+                    conn.execute('''
+                        INSERT INTO replica_secondary
+                            (stream, base_name, base_fingerprint, base_id,
+                             image_name, image_id, geometry)
+                        VALUES (?,?,?,?,?,?,?)
+                    ''', (stream, base, fingerprint, base_id, image,
+                          image_id_new, geometry))
+                conn.execute('COMMIT')
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _visible_image(conn, name):
+        """Resolve an ordinary visible image, refusing hidden replica names."""
+        row = conn.execute('SELECT id, sealed FROM image WHERE name=?',
+                           (name,)).fetchone()
+        if row is None:
+            raise ImageError(f'unknown image: {name}')
+        if conn.execute(
+                'SELECT 1 FROM replica_secondary WHERE image_id=? '
+                'AND promoted_seq IS NULL', (row[0],)).fetchone() is not None:
+            raise ImageError(f'unknown image: {name}')
+        return row[0], row[1]
+
+    @staticmethod
+    def _hidden_image(conn, name):
+        """Reserve ``name`` with a hidden (not yet visible) image row."""
+        occupied = conn.execute(
+            'SELECT 1 FROM image WHERE name=? AND id NOT IN '
+            '(SELECT image_id FROM replica_secondary '
+            'WHERE promoted_seq IS NULL)', (name,)).fetchone()
+        if occupied is not None:
+            raise ImageError(f'image already exists: {name}')
+        try:
+            return conn.execute(
+                'INSERT INTO image(name, sealed) VALUES (?,0)',
+                (name,)).lastrowid
+        except sqlite3.IntegrityError:
+            row = conn.execute(
+                'SELECT id FROM image WHERE name=?', (name,)).fetchone()
+            if row is None:
+                raise
+            return row[0]
+
+    def replica_batch(self, stream, seq):
+        """Return the durable batch ``seq`` payload of a registered path."""
+        validate_name(stream)
+        if type(seq) is not int or seq < 1:
+            raise ImageError('replica batch sequence must be a positive integer')
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            if self._primary_row(conn, stream) is None and conn.execute(
+                    'SELECT 1 FROM replica_secondary WHERE stream=?',
+                    (stream,)).fetchone() is None:
+                raise ImageError(f'unknown replica stream: {stream}')
+            row = conn.execute(
+                'SELECT payload FROM replica_batch WHERE stream=? AND seq=?',
+                (stream, seq)).fetchone()
+            if row is None:
+                raise ImageError(
+                    f'no replica batch {seq} for stream {stream!r}')
+            return bytes(row[0])
+        finally:
+            conn.close()
+
+    def finish_replica(self, stream):
+        """Stop the primary branch's writes and return its final receipt.
+
+        The receipt binds this handoff's complete batch sequence.  It is
+        durable: repeats return the identical bytes and the branch can
+        never be written again.
+        """
+        validate_name(stream)
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                row = self._primary_row(conn, stream)
+                if row is None:
+                    raise ImageError(f'unknown replica stream: {stream}')
+                (stream_v, base_name, base_id, fingerprint, image_name,
+                 image_id_v, geometry, next_seq, closed, receipt) = row
+                if closed:
+                    if receipt is None:
+                        conn.execute('ROLLBACK')
+                        return _encode_replica_receipt(
+                            stream, image_name, geometry, fingerprint,
+                            next_seq - 1, b'\x00' * DIGEST_SIZE)
+                    conn.execute('ROLLBACK')
+                    return bytes(receipt)
+                if next_seq <= REPLICA_MAX_BATCHES:
+                    last_row = conn.execute(
+                        'SELECT seq, digest FROM replica_batch '
+                        'WHERE stream=? ORDER BY seq DESC LIMIT 1',
+                        (stream,)).fetchone()
+                else:
+                    last_row = conn.execute(
+                        'SELECT seq, digest FROM replica_batch '
+                        'WHERE stream=? AND seq=?',
+                        (stream, REPLICA_MAX_BATCHES)).fetchone()
+                if last_row is None:
+                    last_seq, last_digest = 0, b'\x00' * DIGEST_SIZE
+                else:
+                    last_seq, last_digest = last_row
+                receipt = _encode_replica_receipt(
+                    stream, image_name, geometry, fingerprint, last_seq,
+                    last_digest)
+                conn.execute(
+                    'UPDATE replica_primary SET closed=1, receipt=? '
+                    'WHERE stream=?', (receipt, stream))
+                conn.execute('UPDATE image SET sealed=1 WHERE id=?',
+                             (image_id_v,))
+                conn.execute('COMMIT')
+                return receipt
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+    def _received_prefix(self, conn, stream):
+        seq = 0
+        while seq < REPLICA_MAX_BATCHES:
+            if conn.execute(
+                    'SELECT 1 FROM replica_received WHERE stream=? AND seq=?',
+                    (stream, seq + 1)).fetchone() is None:
+                break
+            seq += 1
+        return seq
+
+    def receive_replica(self, stream, batch):
+        """Accept one batch at the receiving station.
+
+        Batches may arrive out of order or repeatedly.  Returns the last
+        sequence of the contiguous prefix now held (0 when empty).  A
+        same-sequence batch with different bytes, a batch of another path
+        or one built on a different base raises ImageError and changes
+        neither the held batches nor their visible content.
+        """
+        validate_name(stream)
+        if not isinstance(batch, bytes):
+            raise ImageError('replica batch must be bytes')
+        batch_stream, image_name, geometry, fingerprint, seq, changes = \
+            _decode_replica_batch(batch)
+        if batch_stream != stream:
+            raise ImageError('replica batch belongs to another stream')
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                row = conn.execute(
+                    'SELECT base_fingerprint, image_name, geometry '
+                    'FROM replica_secondary WHERE stream=?',
+                    (stream,)).fetchone()
+                if row is None:
+                    raise ImageError(f'unknown replica stream: {stream}')
+                base_fingerprint, bound_image, bound_geometry = row
+                if bound_image != image_name:
+                    raise ImageError('replica batch names a different image')
+                if bound_geometry != geometry:
+                    raise ImageError('replica batch geometry differs')
+                if fingerprint != base_fingerprint:
+                    raise ImageError(
+                        'replica batch was built on a different base')
+                existing = conn.execute(
+                    'SELECT digest FROM replica_received '
+                    'WHERE stream=? AND seq=?', (stream, seq)).fetchone()
+                if existing is not None:
+                    if existing[0] != digest_of(batch):
+                        raise ImageError(
+                            f'replica batch {seq} conflicts with the '
+                            f'already received batch')
+                    conn.execute('ROLLBACK')
+                    return self._received_prefix(conn, stream)
+                conn.execute(
+                    'INSERT INTO replica_received(stream, seq, payload, '
+                    'digest) VALUES (?,?,?,?)',
+                    (stream, seq, batch, digest_of(batch)))
+                # Keep received content in the shared content table so
+                # replica_read can deliver the prefix without re-parsing
+                # every payload (and so a promoted target never re-reads
+                # the medium).
+                for block, digest, data in changes:
+                    if digest is not None:
+                        conn.execute(
+                            'INSERT OR IGNORE INTO blob(digest, data) '
+                            'VALUES (?,?)', (digest, data))
+                conn.execute('COMMIT')
+                return self._received_prefix(conn, stream)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+    def replica_read(self, stream, start, count):
+        """Read blocks of the receiving station's contiguous prefix.
+
+        The range follows ordinary reads over the target image.  Returns
+        ``(prefix_seq, block_bytes)``: ``block_bytes`` reflects every
+        batch of the contiguous prefix actually received, while held
+        batches beyond a gap are never delivered.
+        """
+        validate_name(stream)
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            row = conn.execute(
+                'SELECT base_id, geometry FROM replica_secondary '
+                'WHERE stream=?', (stream,)).fetchone()
+            if row is None:
+                raise ImageError(f'unknown replica stream: {stream}')
+            base_id, geometry = row
+            check_range(geometry, start, count)
+            if count > MAX_READ:
+                raise ImageError('read exceeds block limit')
+            prefix = self._received_prefix(conn, stream)
+            effective = {}
+            for block, digest in conn.execute(
+                    'SELECT block, digest FROM mapping WHERE image=? '
+                    'AND block>=? AND block<?',
+                    (base_id, start, start + count)):
+                effective[block] = digest
+            for seq in range(1, prefix + 1):
+                payload_row = conn.execute(
+                    'SELECT payload FROM replica_received '
+                    'WHERE stream=? AND seq=?', (stream, seq)).fetchone()
+                for block, digest, _data in \
+                        _decode_replica_batch(payload_row[0])[5]:
+                    if start <= block < start + count:
+                        if digest is None:
+                            effective.pop(block, None)
+                        else:
+                            effective[block] = digest
+            data = bytearray(count * BLOCK_SIZE)
+            for block, digest in effective.items():
+                payload_row = conn.execute(
+                    'SELECT data FROM blob WHERE digest=?',
+                    (digest,)).fetchone()
+                contents = payload_row[0] if payload_row is not None else None
+                verify_payload(digest, contents)
+                offset = (block - start) * BLOCK_SIZE
+                data[offset:offset + BLOCK_SIZE] = contents
+            return prefix, bytes(data)
+        finally:
+            conn.close()
+
+    def promote_replica(self, stream, receipt):
+        """Make the received target an ordinary writable image.
+
+        Accepted only when the receipt belongs to this path, the batches
+        match it and every batch from the base through the final one is
+        present.  A missing batch raises ImageError containing ``missing
+        batch`` and leaves the target unavailable with all received
+        batches intact.  Repeated promotion with the same receipt replays
+        the final sequence.  Local edits made after promotion survive
+        replays and re-receipts of the original batches.
+        """
+        validate_name(stream)
+        if not isinstance(receipt, bytes):
+            raise ImageError('replica receipt must be bytes')
+        (rec_stream, rec_image, rec_geometry, rec_fingerprint, rec_final_seq,
+         rec_final_digest) = _decode_replica_receipt(receipt)
+        if rec_stream != stream:
+            raise ImageError('replica receipt belongs to another stream')
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                row = conn.execute(
+                    'SELECT base_name, base_fingerprint, base_id, image_name,'
+                    ' image_id, geometry, promoted_seq, promoted_digest '
+                    'FROM replica_secondary WHERE stream=?',
+                    (stream,)).fetchone()
+                if row is None:
+                    raise ImageError(f'unknown replica stream: {stream}')
+                (base_name, fingerprint, base_id, image_name, image_id_v,
+                 geometry, promoted_seq, promoted_digest) = row
+                if rec_image != image_name or rec_geometry != geometry:
+                    raise ImageError('replica receipt does not match the '
+                                     'registered target')
+                if rec_fingerprint != fingerprint:
+                    raise ImageError('replica receipt does not match the base')
+                if promoted_seq is not None:
+                    if (promoted_seq != rec_final_seq
+                            or bytes(promoted_digest) != rec_final_digest):
+                        raise ImageError(
+                            'replica receipt does not match the promotion')
+                    conn.execute('ROLLBACK')
+                    return promoted_seq
+                if rec_final_seq > REPLICA_MAX_BATCHES:
+                    raise ImageError('replica receipt sequence out of range')
+                last = None
+                for seq in range(1, rec_final_seq + 1):
+                    got = conn.execute(
+                        'SELECT digest FROM replica_received '
+                        'WHERE stream=? AND seq=?', (stream, seq)).fetchone()
+                    if got is None:
+                        raise ImageError(
+                            f'missing batch {seq} of {rec_final_seq}: '
+                            f'the replica handoff is incomplete')
+                    last = got[0]
+                if rec_final_seq == 0:
+                    if rec_final_digest != b'\x00' * DIGEST_SIZE:
+                        raise ImageError('replica receipt does not match '
+                                         'the batches')
+                elif bytes(last) != rec_final_digest:
+                    raise ImageError('replica receipt does not match '
+                                     'the batches')
+
+                # Every batch is present and accounted for.  Lazily fill any
+                # missing delta rows from the received batch payloads, then
+                # make the hidden name an ordinary writable image.  The base
+                # mapping is never copied wholesale: the image stays layered
+                # (base + delta) and reads/writes use the layer conventions.
+                batches = []
+                for seq in range(1, rec_final_seq + 1):
+                    payload_row = conn.execute(
+                        'SELECT payload FROM replica_received '
+                        'WHERE stream=? AND seq=?', (stream, seq)).fetchone()
+                    batches.append(_decode_replica_batch(payload_row[0])[5])
+                image_id_row = conn.execute(
+                    'SELECT image_id FROM replica_secondary WHERE stream=?',
+                    (stream,)).fetchone()
+                for changes in batches:
+                    for block, digest, data in changes:
+                        if digest is not None:
+                            conn.execute(
+                                'INSERT OR IGNORE INTO blob(digest, data) '
+                                'VALUES (?,?)', (digest, data))
+                        conn.execute(
+                            'INSERT INTO image_layer_delta(image, block, '
+                            'digest) VALUES (?,?,?) '
+                            'ON CONFLICT(image, block) DO UPDATE SET '
+                            'digest=excluded.digest',
+                            (image_id_row[0], block, digest))
+                conn.execute('UPDATE image SET sealed=0 WHERE id=?',
+                             (image_id_v,))
+                conn.execute(
+                    'UPDATE image_layer SET stream=NULL WHERE image=?',
+                    (image_id_v,))
+                conn.execute(
+                    'UPDATE replica_secondary SET promoted_seq=?, '
+                    'promoted_digest=? WHERE stream=?',
+                    (rec_final_seq, rec_final_digest, stream))
+                conn.execute('COMMIT')
+                return rec_final_seq
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # Integrity protection and recovery (protect / scrub)
@@ -1346,6 +2353,11 @@ class ImageStore:
              bound_choices, result_json) = plan_row
 
             target_id, target_sealed = image_id(conn, target)
+            if conn.execute(
+                    'SELECT 1 FROM replica_primary WHERE image_id=?',
+                    (target_id,)).fetchone() is not None:
+                raise ImageError(
+                    'apply target is a replica branch reserved for handoff')
             if target_sealed:
                 raise ImageError('apply target must be a writable image')
             if target_id == left_id or target_id == right_id:
@@ -1838,17 +2850,40 @@ class _FetchWorker(threading.Thread):
         conn.execute('BEGIN')
         try:
             found = conn.execute(
-                'SELECT id FROM image WHERE name=?', (image_name,)).fetchone()
-            if found is None:
+                'SELECT id, sealed FROM image WHERE name=?',
+                (image_name,)).fetchone()
+            if found is None or conn.execute(
+                    'SELECT 1 FROM replica_secondary WHERE image_id=? '
+                    'AND promoted_seq IS NULL',
+                    (found[0],)).fetchone() is not None:
                 raise ImageError(f'unknown image: {image_name}')
             identifier = found[0]
             geometry = ImageStore.geometry(conn)
             if type(geometry) is not int or start + count > geometry:
                 raise ImageError('range outside image')
-            rows = conn.execute('''
-                SELECT block, digest FROM mapping
-                WHERE image=? AND block>=? AND block<?
-            ''', (identifier, start, start + count)).fetchall()
+            digests = {}
+            layer = conn.execute(
+                'SELECT base FROM image_layer WHERE image=?',
+                (identifier,)).fetchone()
+            if layer is None:
+                rows = conn.execute('''
+                    SELECT block, digest FROM mapping
+                    WHERE image=? AND block>=? AND block<?
+                ''', (identifier, start, start + count)).fetchall()
+            else:
+                rows = conn.execute('''
+                    SELECT block, digest FROM mapping
+                    WHERE image=? AND block>=? AND block<?
+                ''', (layer[0], start, start + count)).fetchall()
+                delta = conn.execute('''
+                    SELECT block, digest FROM image_layer_delta
+                    WHERE image=? AND block>=? AND block<?
+                ''', (identifier, start, start + count)).fetchall()
+                overrides = {block: digest for block, digest in delta}
+                rows = [(block, digest) for block, digest in rows
+                        if block not in overrides or overrides[block] is not None]
+                rows += [(block, digest) for block, digest in delta
+                         if digest is not None]
             digests = dict(rows)
         finally:
             conn.rollback()
