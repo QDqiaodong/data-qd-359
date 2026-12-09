@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import struct
+import tempfile
 import threading
 
 BLOCK_SIZE = 4096
@@ -19,6 +21,16 @@ MAX_COPY_BLOCKS = 65536
 COPY_BATCH_BLOCKS = 64
 MAX_COPY_JOBS = 8
 COPY_SNAPSHOT_PREFIX = '\x00rawcopy:'
+# Integrity protection (protect / scrub).
+MAX_PROTECTED_IMAGES = 4
+MAX_PROTECT_BLOCKS = 65536
+MAX_PROTECT_CONTENTS = 4096
+GUARD_DIR_SUFFIX = '.guard'
+GUARD_LOCK_NAME = 'lock'
+GUARD_MAGIC = b'IMGSTORE-GUARD-1'
+GUARD_HEADER = struct.Struct('>16sQHIII')
+assert len(GUARD_MAGIC) == 16
+DIGEST_SIZE = 32
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), blocks INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS image (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, sealed INTEGER NOT NULL);
@@ -167,6 +179,71 @@ def image_id(conn, name):
     return found
 
 
+# ----------------------------------------------------------------------
+# GF(256) Reed-Solomon coding: two parity blocks rebuild any <=2 lost or
+# overwritten content blocks.  Field polynomial 0x11d (x^8+x^4+x^3+x^2+1),
+# primitive element 2.
+# ----------------------------------------------------------------------
+def _build_gf_tables():
+    exp = [0] * 512
+    log = [0] * 256
+    value = 1
+    for index in range(255):
+        exp[index] = value
+        log[value] = index
+        value <<= 1
+        if value & 0x100:
+            value ^= 0x11d
+    for index in range(255, 512):
+        exp[index] = exp[index - 255]
+    return exp, log
+
+
+_GF_EXP, _GF_LOG = _build_gf_tables()
+# _MUL_TABLE[a][b] = a*b; one 64 KiB table, pure-Python block coding then
+# works through byte translation instead of per-byte Python arithmetic.
+_MUL_TABLE = tuple(
+    bytes(0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+          for b in range(256))
+    for a in range(256)
+)
+
+
+def gf_pow2(power):
+    """Return the field element 2 ** ``power`` (power taken modulo 255)."""
+    return _GF_EXP[power % 255]
+
+
+def gf_inverse(value):
+    if value == 0:
+        raise ImageError('block checksum: protection coding failure')
+    return _GF_EXP[255 - _GF_LOG[value]]
+
+
+def gf_scale_block(coefficient, block):
+    if coefficient == 1:
+        return block
+    return block.translate(_MUL_TABLE[coefficient])
+
+
+def gf_xor(target, other):
+    return bytes(a ^ b for a, b in zip(target, other))
+
+
+def digest_of(data):
+    return hashlib.sha256(data).digest()
+
+
+def verify_payload(digest, data):
+    """Raise ImageError when payload bytes no longer match their identity."""
+    if data is None or digest_of(data) != digest:
+        raise ImageError('block checksum mismatch: stored payload is corrupt')
+
+
+def block_checksum_error():
+    return ImageError('block checksum mismatch: stored payload is corrupt')
+
+
 def new_image(conn, name, sealed):
     if type(name) is not str or not 1 <= len(name) <= 128 or '\x00' in name:
         raise ImageError('invalid image name')
@@ -174,6 +251,109 @@ def new_image(conn, name, sealed):
         return conn.execute('INSERT INTO image(name,sealed) VALUES (?,?)', (name, sealed)).lastrowid
     except sqlite3.IntegrityError as exc:
         raise ImageError(f'image already exists: {name}') from exc
+
+
+# ----------------------------------------------------------------------
+# Persistent recovery data lives in sidecar files next to the SQLite
+# repository (the <repo>.guard directory), never inside the content table:
+# only original blob payload bytes are assumed to lose their bytes, while
+# digests, mappings and these reserved files stay intact.
+# ----------------------------------------------------------------------
+def guard_dir_for(repo_path):
+    return Path(repo_path).parent / (Path(repo_path).name + GUARD_DIR_SUFFIX)
+
+
+def guard_file_for(repo_path, image_name):
+    digest = hashlib.sha256(image_name.encode('utf-8')).hexdigest()
+    return guard_dir_for(repo_path) / f'{digest}.rs2'
+
+
+def encode_guard(image_id, image_name, members, parities):
+    """Serialise one image's protection set.
+
+    Layout: fixed header, UTF-8 image name, packed 32-byte content digests,
+    then two 4 KiB parity blocks.
+    """
+    encoded_name = image_name.encode('utf-8')
+    header = GUARD_HEADER.pack(GUARD_MAGIC, image_id, len(encoded_name),
+                               len(members), len(parities), BLOCK_SIZE)
+    parts = [header, encoded_name, b''.join(members)]
+    parts.extend(parities)
+    return b''.join(parts)
+
+
+def decode_guard(blob):
+    if len(blob) < GUARD_HEADER.size:
+        raise ImageError('protection file is corrupt')
+    magic, image_id, name_len, member_count, parity_count, block_size = \
+        GUARD_HEADER.unpack(blob[:GUARD_HEADER.size])
+    if magic != GUARD_MAGIC or block_size != BLOCK_SIZE or parity_count != 2:
+        raise ImageError('protection file is corrupt')
+    cursor = GUARD_HEADER.size
+    end = cursor + name_len
+    if end > len(blob):
+        raise ImageError('protection file is corrupt')
+    image_name = blob[cursor:end].decode('utf-8')
+    cursor = end
+    members = []
+    for _ in range(member_count):
+        members.append(blob[cursor:cursor + DIGEST_SIZE])
+        cursor += DIGEST_SIZE
+    parities = []
+    for _ in range(parity_count):
+        parities.append(blob[cursor:cursor + BLOCK_SIZE])
+        cursor += BLOCK_SIZE
+    if cursor != len(blob) or any(len(item) != DIGEST_SIZE for item in members):
+        raise ImageError('protection file is corrupt')
+    if members and len(set(members)) != member_count:
+        raise ImageError('protection file is corrupt')
+    return image_id, image_name, members, parities
+
+
+@contextmanager
+def guard_dir_lock(guard_dir):
+    """Blocking flock serialising protect/scrub across processes.
+
+    The lock file lives inside the reserved guard directory.  An flock is
+    released automatically by the kernel when a process is SIGKILLed, so a
+    killed maintenance call never leaves a stale lock behind.
+    """
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(guard_dir / GUARD_LOCK_NAME,
+                      os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def atomic_write_guard(target, payload):
+    """Durably replace a guard file via a same-directory temp file."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + '.', suffix='.tmp',
+                                    dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target)
+        directory_fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class Reader:
@@ -185,10 +365,15 @@ class Reader:
         if count > MAX_READ:
             raise ImageError('read exceeds block limit')
         data = bytearray(count * BLOCK_SIZE)
-        for block, contents in self.conn.execute('''
-            SELECT block, data FROM mapping JOIN blob USING(digest)
+        # LEFT JOIN keeps a mapping whose content row vanished visible: that
+        # is corruption (the identity exists but its payload does not), while
+        # an absent mapping row remains a genuine implicit zero block.
+        for block, digest, contents in self.conn.execute('''
+            SELECT block, mapping.digest, blob.data
+            FROM mapping LEFT JOIN blob USING(digest)
             WHERE image=? AND block>=? AND block<?
             ''', (self.identifier, start, start + count)):
+            verify_payload(digest, contents)
             offset = (block - start) * BLOCK_SIZE
             data[offset:offset + BLOCK_SIZE] = contents
         return bytes(data)
@@ -297,6 +482,295 @@ class ImageStore:
             return view.read(start, count)
 
     # ------------------------------------------------------------------
+    # Integrity protection and recovery (protect / scrub)
+    # ------------------------------------------------------------------
+
+    def _load_guard(self, name):
+        """Load and validate the guard file of ``name``; None if absent."""
+        target = guard_file_for(self.path, name)
+        try:
+            raw = target.read_bytes()
+        except FileNotFoundError:
+            return None
+        return decode_guard(raw)
+
+    def _protection_damaged(self, conn, members):
+        """Return the digests of protection members whose payload is bad.
+
+        A missing blob row and a checksum mismatch both count as one damaged
+        distinct content.  Each lookup is a primary-key point query, so the
+        scan cost stays bounded by the (at most 4096) member contents.
+        """
+        damaged = []
+        for digest in members:
+            row = conn.execute(
+                'SELECT data FROM blob WHERE digest=?', (digest,)).fetchone()
+            if row is None or digest_of(row[0]) != digest:
+                damaged.append(digest)
+        return damaged
+
+    @staticmethod
+    def _build_parities(rows):
+        """Build two Reed-Solomon parity blocks over (digest, data) rows.
+
+        Member ``i`` contributes with coefficient ``2 ** i`` over GF(256):
+        P0 = sum d_i and P1 = sum 2**i * d_i, both 4 KiB XOR accumulators.
+        Scaling runs through a byte translation table and the XOR folds use
+        fixed-width big integers so a 4096-member set stays fast.
+        """
+        parity_zero = 0
+        parity_scaled = 0
+        for index, (_digest, data) in enumerate(rows):
+            if len(data) != BLOCK_SIZE:
+                raise ImageError('block checksum mismatch: stored payload is corrupt')
+            parity_zero ^= int.from_bytes(data, 'little')
+            coefficient = gf_pow2(index)
+            scaled = data if coefficient == 1 else \
+                gf_scale_block(coefficient, data)
+            parity_scaled ^= int.from_bytes(scaled, 'little')
+        return (parity_zero.to_bytes(BLOCK_SIZE, 'little'),
+                parity_scaled.to_bytes(BLOCK_SIZE, 'little'))
+
+    @staticmethod
+    def _reconstruct(members, rows, damaged, parities):
+        """Rebuild every damaged member from the parity blocks.
+
+        Returns ``{digest: original_bytes}``.  With two parity blocks any one
+        or two damaged contents are recoverable; every rebuilt payload is
+        re-checked against its digest identity before being returned.
+        """
+        index_by_digest = {digest: index for index, digest in enumerate(members)}
+        positions = sorted(index_by_digest[digest] for digest in damaged)
+        p_zero, p_scaled = parities
+        for index, (digest, data) in enumerate(rows):
+            if index in positions:
+                continue
+            p_zero = gf_xor(p_zero, data)
+            coefficient = gf_pow2(index)
+            if coefficient == 1:
+                p_scaled = gf_xor(p_scaled, data)
+            else:
+                p_scaled = gf_xor(p_scaled, gf_scale_block(coefficient, data))
+
+        rebuilt = {}
+        if len(positions) == 1:
+            index = positions[0]
+            recovered = p_zero
+            rebuilt[members[index]] = recovered
+        else:
+            x_index, y_index = positions
+            coefficient_y = gf_pow2(y_index)
+            # Eliminate d_y: coefficient_y * P0' - P1' leaves
+            # (2^y - 2^x) * d_x, then P0' gives d_y as d_x + P0'.
+            numerator = bytes(a ^ b for a, b in
+                              zip(gf_scale_block(coefficient_y, p_zero),
+                                  p_scaled))
+            factor = gf_pow2(x_index) ^ coefficient_y
+            recovered_x = gf_scale_block(gf_inverse(factor), numerator)
+            recovered_y = gf_xor(p_zero, recovered_x)
+            rebuilt[members[x_index]] = recovered_x
+            rebuilt[members[y_index]] = recovered_y
+
+        for digest, payload in rebuilt.items():
+            if len(payload) != BLOCK_SIZE or digest_of(payload) != digest:
+                raise ImageError('block checksum mismatch: protection data '
+                                 'cannot reconstruct the original payload')
+        return rebuilt
+
+    def protect(self, name):
+        """Generate durable recovery data for a sealed image.
+
+        Returns the number of distinct non-zero content blocks the image
+        references.  At most :data:`MAX_PROTECTED_IMAGES` images per
+        repository, each limited to :data:`MAX_PROTECT_BLOCKS` logical blocks
+        and :data:`MAX_PROTECT_CONTENTS` distinct non-zero contents.  Every
+        source byte must still match its content identity, otherwise an
+        ImageError containing ``block checksum`` is raised and no protection
+        is established.  Re-protecting an already protected name is
+        idempotent and returns the original count without re-verification.
+        """
+        validate_name(name)
+        guard_dir = guard_dir_for(self.path)
+        try:
+            with guard_dir_lock(guard_dir):
+                conn = self.connect()
+                try:
+                    self.ensure_schema(conn)
+                    target = guard_file_for(self.path, name)
+                    if target.exists():
+                        # Established protection: answer from the reserved file.
+                        _image_id, stored_name, members, _parities = \
+                            decode_guard(target.read_bytes())
+                        if stored_name != name:
+                            raise ImageError('protection file is corrupt')
+                        return len(members)
+
+                    identifier, sealed = image_id(conn, name)
+                    if not sealed:
+                        raise ImageError('only sealed images can be protected')
+
+                    guard_files = [item for item in guard_dir.glob('*.rs2')
+                                   if item.is_file()]
+                    if len(guard_files) >= MAX_PROTECTED_IMAGES:
+                        raise ImageError(
+                            f'at most {MAX_PROTECTED_IMAGES} protected images '
+                            f'per repository')
+
+                    block_count = conn.execute(
+                        'SELECT count(*) FROM mapping WHERE image=?',
+                        (identifier,)).fetchone()[0]
+                    if block_count > MAX_PROTECT_BLOCKS:
+                        raise ImageError(
+                            f'protection supports at most '
+                            f'{MAX_PROTECT_BLOCKS} logical blocks; image '
+                            f'references {block_count}')
+
+                    members = [row[0] for row in conn.execute(
+                        'SELECT DISTINCT digest FROM mapping WHERE image=? '
+                        'ORDER BY digest', (identifier,)).fetchall()]
+                    if len(members) > MAX_PROTECT_CONTENTS:
+                        raise ImageError(
+                            f'protection supports at most '
+                            f'{MAX_PROTECT_CONTENTS} distinct non-zero '
+                            f'contents; image has {len(members)}')
+
+                    # Every source byte must still match its content
+                    # identity; a missing blob row or a checksum mismatch
+                    # both abort before any protection file is created.
+                    rows = []
+                    for digest in members:
+                        row = conn.execute(
+                            'SELECT data FROM blob WHERE digest=?',
+                            (digest,)).fetchone()
+                        if row is None:
+                            raise block_checksum_error()
+                        data = row[0]
+                        if len(data) != BLOCK_SIZE or digest_of(data) != digest:
+                            raise block_checksum_error()
+                        rows.append((digest, data))
+
+                    parities = self._build_parities(rows)
+                    payload = encode_guard(identifier, name, members, parities)
+                finally:
+                    conn.close()
+                # The repository is untouched; the reserved file is the only
+                # new durable state and it appears atomically.
+                atomic_write_guard(target, payload)
+                return len(members)
+        except BaseException:
+            # A rejected protection leaves no reserved directory behind when
+            # no protection set has ever been established here.
+            if guard_dir.exists() and not list(guard_dir.glob('*.rs2')):
+                (guard_dir / GUARD_LOCK_NAME).unlink(missing_ok=True)
+                try:
+                    guard_dir.rmdir()
+                except OSError:
+                    pass
+            raise
+
+    def scrub(self, name, *, on_event=None):
+        """Inspect and, when possible, restore a protected image's payloads.
+
+        Only payload bytes inside the image's protection scope are touched;
+        mappings of every source image and branch are never modified, and
+        blob rows are updated in place so existing readers keep their old
+        snapshot.  One or two damaged distinct contents are rebuilt in a
+        single atomic commit; three or more raise ImageError containing
+        ``unrecoverable`` and leave every payload byte untouched.
+        """
+        validate_name(name)
+        if on_event is not None and not callable(on_event):
+            raise ImageError('on_event must be callable')
+        # Checked before taking the lock so scrubbing an unprotected image
+        # never materialises the reserved directory.
+        if not guard_file_for(self.path, name).exists():
+            raise ImageError(f'image is not protected: {name}')
+        with guard_dir_lock(guard_dir_for(self.path)):
+            loaded = self._load_guard(name)
+            if loaded is None:
+                raise ImageError(f'image is not protected: {name}')
+            image_id_guard, stored_name, members, parities = loaded
+            if stored_name != name:
+                raise ImageError('protection file is corrupt')
+
+            # Phase 1: read-only initial scan.  The connection is closed
+            # before the callback so another process can commit ordinary
+            # edits and truncate the WAL while the callback is paused.
+            conn = self.connect()
+            try:
+                self.ensure_schema(conn)
+                found = conn.execute(
+                    'SELECT id, sealed FROM image WHERE name=?',
+                    (name,)).fetchone()
+                if found is None or found[0] != image_id_guard:
+                    raise ImageError(
+                        f'protection for {name!r} no longer matches the '
+                        f'repository')
+                damaged = self._protection_damaged(conn, members)
+            finally:
+                conn.close()
+
+            if on_event is not None:
+                on_event('scanned', len(damaged))
+
+            # Phase 2: re-evaluate under a write transaction.  Damage created
+            # during the paused callback is included; the final decision uses
+            # the actual state at repair time.
+            conn = self.connect()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    damaged = self._protection_damaged(conn, members)
+                    if not damaged:
+                        result = 0
+                    elif len(damaged) > 2:
+                        raise ImageError(
+                            f'unrecoverable: {len(damaged)} distinct content '
+                            f'blocks are corrupt, protection tolerates at '
+                            f'most two')
+                    else:
+                        rows = []
+                        for digest in members:
+                            row = conn.execute(
+                                'SELECT data FROM blob WHERE digest=?',
+                                (digest,)).fetchone()
+                            rows.append(
+                                (digest, row[0] if row is not None else None))
+                        rebuilt = self._reconstruct(
+                            members, rows, damaged, parities)
+
+                        for digest, payload in rebuilt.items():
+                            existing = conn.execute(
+                                'SELECT 1 FROM blob WHERE digest=?',
+                                (digest,)).fetchone()
+                            if existing is None:
+                                conn.execute(
+                                    'INSERT INTO blob(digest, data) '
+                                    'VALUES (?,?)', (digest, payload))
+                            else:
+                                # In-place repair: digest, mappings and all
+                                # references stay identical, so every branch
+                                # sharing the content is healed at once.
+                                conn.execute(
+                                    'UPDATE blob SET data=? WHERE digest=?',
+                                    (payload, digest))
+
+                        # Staged but not yet durable: if the process dies
+                        # here, the rollback on reopen keeps the original
+                        # failure observable and scrub simply runs again.
+                        if on_event is not None:
+                            on_event('staged', len(rebuilt))
+                        result = len(rebuilt)
+                    conn.execute('COMMIT')
+                    return result
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute('ROLLBACK')
+                    raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
     # Raw media collection (copy_raw / read_raw / raw_progress)
     # ------------------------------------------------------------------
 
@@ -306,19 +780,26 @@ class ImageStore:
 
         Positions without a captured mapping are implicit zero blocks and are
         delivered as ``BLOCK_SIZE`` zero bytes.  Only one 64-block batch is
-        materialised at a time so the RSS footprint stays bounded.
+        materialised at a time so the RSS footprint stays bounded.  Payloads
+        whose bytes no longer match their content identity are refused with
+        an ImageError carrying ``block checksum`` before any media byte is
+        touched, so a faulty batch never reaches the media and collection
+        progress stays unchanged.
         """
         buffer = bytearray(count * BLOCK_SIZE)
         rows = conn.execute('''
-            SELECT block, COALESCE(data, :zero)
+            SELECT block, mapping.digest, blob.data
             FROM mapping
             LEFT JOIN blob ON blob.digest = mapping.digest
             WHERE mapping.image = :snapshot
               AND mapping.block >= :start AND mapping.block < :end
             ORDER BY mapping.block
-        ''', {'zero': ZERO, 'snapshot': snapshot_id,
+        ''', {'snapshot': snapshot_id,
               'start': start, 'end': start + count})
-        for block, contents in rows:
+        for block, digest, contents in rows:
+            # A mapping always names a content identity; a missing or
+            # checksum-broken payload is corruption, never an implicit hole.
+            verify_payload(digest, contents)
             offset = (block - start) * BLOCK_SIZE
             buffer[offset:offset + BLOCK_SIZE] = contents
         return bytes(buffer)
@@ -756,6 +1237,23 @@ class ImageStore:
             _, state = self._load_plan_for_review(conn, plan)
             if state == 'pending':
                 raise ImageError('merge plan capture has not finished')
+            # Every payload behind a planned block must still match its
+            # content identity before any block bytes are handed out.
+            distinct = conn.execute('''
+                SELECT DISTINCT d.digest FROM (
+                    SELECT base_digest AS digest FROM merge_block WHERE plan=?
+                    UNION ALL
+                    SELECT left_digest FROM merge_block WHERE plan=?
+                    UNION ALL
+                    SELECT right_digest FROM merge_block WHERE plan=?
+                ) AS d WHERE d.digest IS NOT NULL
+            ''', (plan, plan, plan)).fetchall()
+            for (digest,) in distinct:
+                payload = conn.execute(
+                    'SELECT data FROM blob WHERE digest=?', (digest,)).fetchone()
+                if payload is None:
+                    raise block_checksum_error()
+                verify_payload(digest, payload[0])
             rows = conn.execute('''
                 SELECT mb.block,
                        COALESCE(b0.data, :zero),
