@@ -5,11 +5,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
+import selectors
+import signal
+import socket
 import sqlite3
 import stat
 import struct
 import tempfile
 import threading
+import traceback
 
 BLOCK_SIZE = 4096
 ZERO = bytes(BLOCK_SIZE)
@@ -31,6 +36,48 @@ GUARD_MAGIC = b'IMGSTORE-GUARD-1'
 GUARD_HEADER = struct.Struct('>16sQHIII')
 assert len(GUARD_MAGIC) == 16
 DIGEST_SIZE = 32
+
+# ----------------------------------------------------------------------
+# Unix stream read service (serve_reads): frame protocol constants.
+#
+# Frame header (12 bytes, integers unsigned big endian):
+#   b'IF', version 1, frame type, request number, body length.
+# Requests: OPEN=1, CREDIT=2, CANCEL=3.  Responses: OPENED=129, DATA=130,
+# END=131, CANCEL_ACK=132, ERROR=255.
+# ----------------------------------------------------------------------
+STREAM_MAGIC = b'IF'
+STREAM_VERSION = 1
+FRAME_OPEN = 1
+FRAME_CREDIT = 2
+FRAME_CANCEL = 3
+RESP_OPENED = 129
+RESP_DATA = 130
+RESP_END = 131
+RESP_CANCEL_ACK = 132
+RESP_ERROR = 255
+FRAME_HEADER = struct.Struct('>2sBBII')
+DATA_HEADER = struct.Struct('>I')
+OPEN_BODY_HEADER = struct.Struct('>II')
+CREDIT_BODY = struct.Struct('>I')
+STREAM_MAX_BODY = 520
+STREAM_MAX_BLOCKS = 16384
+STREAM_MAX_ACTIVE_PER_CONN = 2
+STREAM_MAX_ACTIVE_TOTAL = 4
+# ASCII error words carried in ERROR frames.
+ERR_BAD_REQUEST = b'bad_request'
+ERR_BUSY = b'busy'
+ERR_READ = b'read_error'
+# Bounding buffers: a blocked reader can never pin more than this much
+# pending output on its own connection, and pump batches stay small so a
+# slow peer cannot stall the event loop or the other connections.
+CONN_OUTBOX_SOFT_LIMIT = 256 * 1024
+PUMP_FRAME_BUDGET_PER_PASS = 256
+# Worker SQLite connections keep a tiny 128 KiB page cache each.  Larger
+# caches let four concurrent full-range walks pin tens of MiB of pages;
+# block lookups are primary-key point queries so a small cache performs
+# identically for this workload and keeps the service inside its RSS
+# budget.
+STREAM_DB_CACHE_KIB = -128
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), blocks INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS image (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, sealed INTEGER NOT NULL);
@@ -1399,3 +1446,715 @@ class ImageStore:
         if on_event is not None:
             on_event('committed')
         return ('applied', changed_blocks)
+
+
+# ----------------------------------------------------------------------
+# Online read service over a Unix-domain stream socket.
+#
+# A successful OPEN pins one committed read version for that request by
+# capturing the image's block -> content-digest mapping inside a short
+# read transaction.  Blob payloads are content-addressed and never
+# deleted by ordinary edits, so the frozen mapping keeps delivering the
+# original bytes even after later commits and WAL truncation.  No SQLite
+# transaction (or read mark) stays open while a request waits for
+# credits, so the service never blocks a WAL checkpoint/truncate and an
+# uncredited request can never stall another request on the same
+# connection.  Holes (absent mappings) stay implicit zero blocks.
+#
+# Threading: one selector/event-loop thread owns every socket and all
+# protocol state; STREAM_MAX_ACTIVE_TOTAL worker threads own one SQLite
+# connection each and only run short, bounded jobs.  Workers can finish
+# out of order, so every request re-orders its DATA results by job
+# sequence before anything is enqueued onto the socket.
+# ----------------------------------------------------------------------
+class _ReadRequest:
+    __slots__ = ('number', 'start', 'count', 'digests', 'state', 'credit',
+                 'cursor', 'delivered', 'inflight', 'next_seq',
+                 'await_seq', 'pending', 'terminal')
+
+    def __init__(self, number, start, count):
+        self.number = number
+        self.start = start
+        self.count = count
+        # Frozen block -> digest map for [start, start + count); None
+        # until the snapshot job completes.
+        self.digests = None
+        # 'opening' -> 'active' -> 'finishing' ; 'cancelled' after a
+        # CANCEL; 'dead' once a terminal ERROR/END is queued.
+        self.state = 'opening'
+        self.credit = 0
+        self.cursor = 0          # blocks dispatched to workers
+        self.delivered = 0       # blocks enqueued as DATA, in order
+        self.inflight = 0        # worker jobs not yet collected
+        self.next_seq = 0        # next job sequence number
+        self.await_seq = 0       # next sequence that may be delivered
+        self.pending = {}        # seq -> (error_word, payload)
+        self.terminal = None     # terminal frame type once queued
+
+    def remaining(self):
+        return self.count - self.delivered
+
+
+class _ReadConnection:
+    __slots__ = ('cid', 'sock', 'requests', 'outbox', 'offset',
+                 'in_buffer', 'closed', 'rr_cursor')
+
+    def __init__(self, cid, sock):
+        self.cid = cid
+        self.sock = sock
+        self.requests = {}
+        # Pending bytes: (frame, tag request number | None, terminal).
+        # Entries of one request always appear in order.
+        self.outbox = []
+        self.offset = 0
+        self.in_buffer = bytearray()
+        self.closed = False
+        self.rr_cursor = 0
+
+    def outbox_bytes(self):
+        return sum(len(frame) for frame, _t, _term in self.outbox) \
+            - self.offset
+
+
+def _encode_frame(frame_type, number, body=b''):
+    return FRAME_HEADER.pack(STREAM_MAGIC, STREAM_VERSION, frame_type,
+                             number, len(body)) + body
+
+
+class _FetchWorker(threading.Thread):
+    """Worker thread: one lazily opened SQLite connection per thread."""
+
+    def __init__(self, store, jobs, wake):
+        super().__init__(name='disk-forks-read-worker', daemon=True)
+        self.store = store
+        self.jobs = jobs
+        self.wake = wake
+        self.conn = None
+
+    def _connect(self):
+        conn = self.store.connect()
+        # A deliberately small page cache keeps four concurrent
+        # maximum-range reads inside the RSS budget; every block lookup
+        # is a primary-key point query anyway.
+        conn.execute(f'PRAGMA cache_size={STREAM_DB_CACHE_KIB}')
+        return conn
+
+    def run(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                self.jobs.task_done()
+                return
+            try:
+                if job[0] == 'open':
+                    result = self._run_open(job[1])
+                else:
+                    result = self._run_fetch(job[1])
+            except ImageError:
+                result = self._error_result(job)
+            except Exception:
+                result = self._error_result(job)
+            self.jobs.task_done()
+            self.wake(result)
+
+    @staticmethod
+    def _error_result(job):
+        if job[0] == 'open':
+            spec = job[1]
+            cid, number = spec[0], spec[1]
+            return ('opened', cid, number, 0, ERR_READ, None)
+        spec = job[1]
+        cid, number, seq = spec[0], spec[1], spec[2]
+        return ('data', cid, number, seq, ERR_READ, None)
+
+    def _run_open(self, spec):
+        cid, number, _seq, image_name, start, count = spec
+        conn = self.conn
+        if conn is None:
+            conn = self.conn = self._connect()
+        # One short read transaction freezes a consistent committed
+        # mapping.  It only captures block -> digest identities (never
+        # the payload bytes), so a full-range scan touches the compact
+        # mapping/index pages rather than streaming every 4 KiB blob
+        # through process memory.  Payload integrity is checked per
+        # block at delivery time in _run_fetch, where a snapshot-time or
+        # later corruption both surface as read_error.  The transaction
+        # ends (and its read mark disappears) before the request can wait
+        # for any credit, so no WAL truncate is blocked.
+        conn.execute('BEGIN')
+        try:
+            found = conn.execute(
+                'SELECT id FROM image WHERE name=?', (image_name,)).fetchone()
+            if found is None:
+                raise ImageError(f'unknown image: {image_name}')
+            identifier = found[0]
+            geometry = ImageStore.geometry(conn)
+            if type(geometry) is not int or start + count > geometry:
+                raise ImageError('range outside image')
+            rows = conn.execute('''
+                SELECT block, digest FROM mapping
+                WHERE image=? AND block>=? AND block<?
+            ''', (identifier, start, start + count)).fetchall()
+            digests = dict(rows)
+        finally:
+            conn.rollback()
+        return ('opened', cid, number, 0, None, digests)
+
+    def _run_fetch(self, spec):
+        cid, number, seq, request, logical = spec
+        conn = self.conn
+        if conn is None:
+            conn = self.conn = self._connect()
+        digest = request.digests.get(logical)
+        if digest is None:
+            # Genuine implicit hole: zero block without a DB round trip.
+            return ('data', cid, number, seq, None, (logical, ZERO))
+        row = conn.execute('SELECT data FROM blob WHERE digest=?',
+                           (digest,)).fetchone()
+        if row is None:
+            raise block_checksum_error()
+        data = row[0]
+        # A fault appearing after the snapshot also ends the request.
+        verify_payload(digest, data)
+        return ('data', cid, number, seq, None, (logical, data))
+
+
+class ReadServer:
+    """Listening Unix stream socket serving frozen-version image reads.
+
+    Build with ``ReadServer(store_path, socket_path)`` then :meth:`start`;
+    :meth:`close` stops accepting, closes every client connection and
+    releases all slots.  Usable as a context manager.  The blocking
+    convenience wrapper is :func:`serve_reads`.
+    """
+
+    # Maximum worker jobs outstanding for one request; bounds how much
+    # block data a stalled peer can pin (in addition to its outbox cap).
+    WINDOW = 4
+
+    def __init__(self, store_path, socket_path):
+        self.store = ImageStore(store_path)
+        self.socket_path = Path(socket_path).absolute()
+        # Geometry is fixed for a repository's lifetime, so read it once
+        # up front; range validation then never needs a worker round trip.
+        with closing(self.store.connect()) as meta:
+            self.geometry = ImageStore.geometry(meta)
+        self.selector = selectors.DefaultSelector()
+        self.jobs = queue.Queue()
+        self.results = queue.Queue()
+        self._stop = threading.Event()
+        self._closed = threading.Event()
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._listening = None
+        self._thread = None
+        self._workers = []
+        self.conns = {}          # stable connection id -> _ReadConnection
+        self._next_cid = 0
+        self.active_total = 0
+
+    # -- lifecycle -----------------------------------------------------
+    def start(self):
+        if self._thread is not None:
+            return self
+        self._bind()
+        for _ in range(STREAM_MAX_ACTIVE_TOTAL):
+            worker = _FetchWorker(self.store, self.jobs, self._post_result)
+            worker.start()
+            self._workers.append(worker)
+        self.selector.register(self._wake_r, selectors.EVENT_READ, 'wake')
+        self.selector.register(self._listening, selectors.EVENT_READ, 'listen')
+        self._thread = threading.Thread(
+            target=self._run, name='disk-forks-read-server', daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self):
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        self._stop.set()
+        self._poke()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+        for _worker in self._workers:
+            self.jobs.put(None)
+        for worker in self._workers:
+            worker.join(timeout=5)
+        for fd in list(self.selector.get_map()):
+            try:
+                self.selector.unregister(fd)
+            except (KeyError, ValueError):
+                pass
+        if self._listening is not None:
+            try:
+                self._listening.close()
+            except OSError:
+                pass
+        for conn in list(self.conns.values()):
+            try:
+                conn.sock.close()
+            except OSError:
+                pass
+        self.selector.close()
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            self.socket_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def _bind(self):
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.socket_path.unlink()
+        except FileNotFoundError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        sock.bind(str(self.socket_path))
+        sock.listen(STREAM_MAX_ACTIVE_TOTAL * 2)
+        self._listening = sock
+
+    # -- cross-thread plumbing ----------------------------------------
+    def _poke(self):
+        try:
+            os.write(self._wake_w, b'\x00')
+        except OSError:
+            pass
+
+    def _post_result(self, result):
+        self.results.put(result)
+        self._poke()
+
+    # -- event loop ----------------------------------------------------
+    def _run(self):
+        while not self._stop.is_set():
+            for key, events in self.selector.select(timeout=0.25):
+                if key.data == 'wake':
+                    self._drain_wake()
+                elif key.data == 'listen':
+                    self._accept()
+                elif isinstance(key.data, _ReadConnection):
+                    conn = key.data
+                    try:
+                        if events & selectors.EVENT_READ:
+                            self._read(conn)
+                            if conn.closed:
+                                continue
+                        if events & selectors.EVENT_WRITE:
+                            self._flush(conn)
+                    except Exception:
+                        # A failure on one connection must never take
+                        # down the event loop serving the others.
+                        self._drop_connection(conn)
+            try:
+                self._collect_results()
+                self._pump_all()
+            except Exception:
+                # Keep the service alive even if one pumping pass trips;
+                # surface the fault rather than hiding it silently.
+                traceback.print_exc()
+
+    def _drain_wake(self):
+        try:
+            while os.read(self._wake_r, 4096):
+                pass
+        except OSError:
+            pass
+
+    def _accept(self):
+        while True:
+            try:
+                sock, _addr = self._listening.accept()
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+            sock.setblocking(False)
+            self._next_cid += 1
+            conn = _ReadConnection(self._next_cid, sock)
+            self.conns[conn.cid] = conn
+            self.selector.register(sock, selectors.EVENT_READ, conn)
+
+    def _drop_connection(self, conn):
+        if conn.closed:
+            return
+        conn.closed = True
+        try:
+            self.selector.unregister(conn.sock)
+        except (KeyError, ValueError):
+            pass
+        try:
+            conn.sock.close()
+        except OSError:
+            pass
+        self.conns.pop(conn.cid, None)
+        # Disconnecting releases every slot the connection held.
+        self.active_total -= sum(
+            1 for request in conn.requests.values()
+            if request.terminal is None)
+        conn.requests.clear()
+        conn.outbox.clear()
+
+    def _read(self, conn):
+        try:
+            chunk = conn.sock.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop_connection(conn)
+            return
+        if not chunk:
+            self._drop_connection(conn)
+            return
+        conn.in_buffer.extend(chunk)
+        self._parse_frames(conn)
+
+    def _parse_frames(self, conn):
+        buffer = conn.in_buffer
+        while len(buffer) >= FRAME_HEADER.size:
+            magic, version, frame_type, number, body_len = \
+                FRAME_HEADER.unpack_from(buffer)
+            # Fatal framing faults tear down only this connection.
+            if (magic != STREAM_MAGIC or version != STREAM_VERSION
+                    or body_len > STREAM_MAX_BODY):
+                self._drop_connection(conn)
+                return
+            if len(buffer) < FRAME_HEADER.size + body_len:
+                return  # rest of the frame has not arrived yet
+            body = bytes(buffer[FRAME_HEADER.size:
+                                FRAME_HEADER.size + body_len])
+            del buffer[:FRAME_HEADER.size + body_len]
+            self._dispatch(conn, frame_type, number, body_len, body)
+            if conn.closed:
+                return
+
+    def _enqueue(self, conn, frame, *, tag, terminal):
+        conn.outbox.append((frame, tag, terminal))
+        try:
+            # modify() defaults data=None and would detach the
+            # connection object from its selector key; re-pass conn.
+            self.selector.modify(
+                conn.sock,
+                selectors.EVENT_READ | selectors.EVENT_WRITE, conn)
+        except (KeyError, ValueError):
+            pass
+
+    def _send_error(self, conn, number, word):
+        self._enqueue(conn, _encode_frame(RESP_ERROR, number, word),
+                      tag=None, terminal=False)
+
+    def _dispatch(self, conn, frame_type, number, body_len, body):
+        if number == 0:
+            self._send_error(conn, 0, ERR_BAD_REQUEST)
+            return
+        if frame_type == FRAME_OPEN:
+            self._handle_open(conn, number, body_len, body)
+        elif frame_type == FRAME_CREDIT:
+            self._handle_credit(conn, number, body_len, body)
+        elif frame_type == FRAME_CANCEL:
+            self._handle_cancel(conn, number, body_len)
+        else:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+
+    # -- OPEN ----------------------------------------------------------
+    def _handle_open(self, conn, number, body_len, body):
+        if number in conn.requests:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        if body_len < OPEN_BODY_HEADER.size:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        start, count = OPEN_BODY_HEADER.unpack_from(body)
+        name_bytes = body[OPEN_BODY_HEADER.size:]
+        if not 1 <= count <= STREAM_MAX_BLOCKS or not name_bytes:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        # Geometry/range is a framing-level validity check, answered with
+        # bad_request without occupying a slot or touching a worker.
+        if start + count > self.geometry:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        try:
+            image_name = name_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        # Names follow the store's own naming rule.
+        if not 1 <= len(image_name) <= 128 or '\x00' in image_name:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        active_here = sum(1 for request in conn.requests.values()
+                          if request.terminal is None)
+        if (active_here >= STREAM_MAX_ACTIVE_PER_CONN
+                or self.active_total >= STREAM_MAX_ACTIVE_TOTAL):
+            # A rejected OPEN never occupies a slot.
+            self._send_error(conn, number, ERR_BUSY)
+            return
+        request = _ReadRequest(number, start, count)
+        conn.requests[number] = request
+        self.active_total += 1
+        self.jobs.put(('open', (conn.cid, number, request.next_seq,
+                                image_name, start, count)))
+
+    # -- CREDIT --------------------------------------------------------
+    def _handle_credit(self, conn, number, body_len, body):
+        if body_len != CREDIT_BODY.size:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        (amount,) = CREDIT_BODY.unpack(body)
+        if amount == 0:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        request = conn.requests.get(number)
+        if request is None or request.terminal is not None \
+                or request.state == 'cancelled':
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        # Unused credit may never exceed the blocks still owed.
+        if request.credit + amount > request.remaining():
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        request.credit += amount
+
+    # -- CANCEL --------------------------------------------------------
+    def _handle_cancel(self, conn, number, body_len):
+        if body_len != 0:
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        request = conn.requests.get(number)
+        if (request is None or request.terminal is not None
+                or request.state not in ('opening', 'active', 'finishing')):
+            self._send_error(conn, number, ERR_BAD_REQUEST)
+            return
+        if request.state == 'opening':
+            # The snapshot job may already be running; remember the
+            # cancellation and answer it when the job result lands.
+            request.state = 'cancelled'
+            return
+        # Frames already fully or partly written cannot be recalled;
+        # drop only frames that never started sending, then end with
+        # CANCEL_ACK as the request's last frame.
+        head_tagged = bool(conn.outbox
+                           and conn.outbox[0][1] == number and conn.offset > 0)
+        kept = []
+        for index, entry in enumerate(conn.outbox):
+            if entry[1] == number and not (index == 0 and head_tagged):
+                continue
+            kept.append(entry)
+        conn.outbox = kept
+        if not head_tagged:
+            # The previous head was removed entirely, so any byte
+            # offset recorded for it no longer applies.
+            conn.offset = 0
+        request.state = 'cancelled'
+        request.pending.clear()
+        self._enqueue(conn, _encode_frame(RESP_CANCEL_ACK, number),
+                      tag=number, terminal=True)
+        request.terminal = RESP_CANCEL_ACK
+
+    # -- worker results ------------------------------------------------
+    def _collect_results(self):
+        while True:
+            try:
+                result = self.results.get_nowait()
+            except queue.Empty:
+                return
+            kind = result[0]
+            if kind == 'opened':
+                _kind, cid, number, _seq, error_word, digests = result
+                conn = self.conns.get(cid)
+                if conn is None:
+                    continue
+                request = conn.requests.get(number)
+                if request is None:
+                    continue
+                if request.state == 'cancelled':
+                    self._enqueue(
+                        conn, _encode_frame(RESP_CANCEL_ACK, number),
+                        tag=number, terminal=True)
+                    request.terminal = RESP_CANCEL_ACK
+                    continue
+                if error_word is not None:
+                    self._terminate_with_error(conn, request, error_word)
+                    continue
+                request.digests = digests
+                request.state = 'active'
+                self._enqueue(conn, _encode_frame(RESP_OPENED, number),
+                              tag=number, terminal=False)
+            else:
+                _kind, cid, number, seq, error_word, payload = result
+                conn = self.conns.get(cid)
+                if conn is None:
+                    continue
+                request = conn.requests.get(number)
+                if request is None:
+                    continue
+                request.inflight -= 1
+                if request.state == 'cancelled':
+                    # Cancelled while the fetch was running: nothing of
+                    # this result is ever sent; the ACK is already queued.
+                    continue
+                request.pending[seq] = (error_word, payload)
+                self._drain_pending(conn, request)
+
+    def _drain_pending(self, conn, request):
+        # Emit DATA frames strictly in logical block order, regardless of
+        # which worker finished first.
+        while request.await_seq in request.pending:
+            seq = request.await_seq
+            error_word, payload = request.pending.pop(seq)
+            request.await_seq += 1
+            if error_word is not None:
+                self._terminate_with_error(conn, request, error_word)
+                return
+            logical, data = payload
+            frame = _encode_frame(
+                RESP_DATA, request.number,
+                DATA_HEADER.pack(logical) + data)
+            self._enqueue(conn, frame, tag=request.number, terminal=False)
+            request.delivered += 1
+            if request.delivered == request.count:
+                # Appended directly after the final DATA, so ordering is
+                # guaranteed even with other requests' frames queued.
+                request.state = 'dead'
+                self._enqueue(conn,
+                              _encode_frame(RESP_END, request.number),
+                              tag=request.number, terminal=True)
+                request.terminal = RESP_END
+
+    def _terminate_with_error(self, conn, request, word):
+        request.state = 'dead'
+        request.pending.clear()
+        self._enqueue(conn,
+                      _encode_frame(RESP_ERROR, request.number, word),
+                      tag=request.number, terminal=True)
+        request.terminal = RESP_ERROR
+
+    # -- credit-driven pumping ----------------------------------------
+    def _pump_all(self):
+        conns = [conn for conn in self.conns.values() if not conn.closed]
+        if not conns:
+            return
+        budget = PUMP_FRAME_BUDGET_PER_PASS
+        rotated = 0
+        while budget > 0 and rotated < len(conns):
+            progressed = False
+            for conn in conns:
+                if conn.closed:
+                    continue
+                if conn.outbox_bytes() >= CONN_OUTBOX_SOFT_LIMIT:
+                    continue
+                if self._pump_conn(conn):
+                    progressed = True
+                    budget -= 1
+                    if budget <= 0:
+                        break
+            if not progressed:
+                rotated += 1
+            else:
+                rotated = 0
+
+    def _pump_conn(self, conn):
+        # Round-robin so one greedy request cannot starve its neighbour.
+        numbers = list(conn.requests)
+        if not numbers:
+            return False
+        for offset in range(len(numbers)):
+            index = (conn.rr_cursor + offset) % len(numbers)
+            request = conn.requests[numbers[index]]
+            if request.state != 'active':
+                continue
+            if (request.credit <= 0 or request.cursor >= request.count
+                    or request.inflight >= self.WINDOW):
+                continue
+            if conn.outbox_bytes() >= CONN_OUTBOX_SOFT_LIMIT:
+                return False
+            conn.rr_cursor = (index + 1) % len(numbers)
+            logical = request.start + request.cursor
+            seq = request.next_seq
+            request.next_seq += 1
+            request.cursor += 1
+            request.credit -= 1
+            request.inflight += 1
+            if request.cursor == request.count:
+                request.state = 'finishing'
+            self.jobs.put(('data', (conn.cid, request.number, seq,
+                                    request, logical)))
+            return True
+        return False
+
+    # -- writes --------------------------------------------------------
+    def _flush(self, conn):
+        while conn.outbox:
+            frame, tag, terminal = conn.outbox[0]
+            view = memoryview(frame)[conn.offset:]
+            try:
+                written = conn.sock.send(view)
+            except BlockingIOError:
+                return
+            except OSError:
+                self._drop_connection(conn)
+                return
+            conn.offset += written
+            if conn.offset < len(frame):
+                return
+            conn.outbox.pop(0)
+            conn.offset = 0
+            if terminal:
+                self._release_after_terminal(conn, tag)
+        try:
+            self.selector.modify(conn.sock, selectors.EVENT_READ, conn)
+        except (KeyError, ValueError):
+            pass
+
+    def _release_after_terminal(self, conn, number):
+        # The slot stays occupied until the terminal frame has been
+        # fully written; only now may the request number be reused.
+        request = conn.requests.pop(number, None)
+        if request is not None and request.terminal is not None:
+            self.active_total -= 1
+
+
+def serve_reads(store_path, socket_path):
+    """Serve frozen-version image reads on a Unix stream socket.
+
+    ``store_path`` names an existing repository and ``socket_path`` the
+    filesystem location of the Unix-domain stream socket to bind.  The
+    call runs the service (installing SIGINT/SIGTERM handlers when called
+    from the main thread) until stopped; for an embedded, programmatically
+    stoppable service use :class:`ReadServer` as a context manager.
+
+    Each accepted ``OPEN`` is pinned to one committed read version taken
+    in a transaction that finishes immediately, so concurrent editors in
+    other processes keep committing and truncating the WAL while long
+    reads pause for credits.
+    """
+    server = ReadServer(store_path, socket_path)
+    server.start()
+    if threading.current_thread() is threading.main_thread():
+        def _handle(_signum, _frame):
+            server._stop.set()
+            server._poke()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(signum, _handle)
+            except (ValueError, OSError):
+                pass
+    try:
+        while not server._stop.wait(0.25):
+            pass
+    finally:
+        server.close()
+    return server

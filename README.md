@@ -47,3 +47,43 @@ python3 -B demo.py
 ```
 
 The demo interrupts a real process after uncommitted pages reach the WAL. Reopening shows `AAAA`. A new commit changes only the repair fork to `RRRR`, the checkpoint retains `AAAA` and a discarded block reads `00000000` in hex.
+
+## Online read stream (`serve_reads`)
+
+`disk_forks.serve_reads(store_path, socket_path)` (or the embedded
+`ReadServer(store_path, socket_path)` context manager) serves an existing
+repository over a Linux Unix-domain stream socket, so one local connection
+can inspect many image ranges without holding a SQLite snapshot open.
+Each accepted `OPEN` fixes one committed read version for that request:
+the block-to-content-digest mapping is captured in a transaction that
+finishes immediately, and content-addressed blob bytes are never deleted
+by ordinary edits. A long read can therefore pause for credits while
+other processes commit and run `wal_checkpoint(TRUNCATE)` — the truncate
+never reports busy — and still resume on its original bytes, including
+implicit zero blocks for holes.
+
+Frames are `IF`, version `1`, a one-byte type, a four-byte nonzero
+request number and a four-byte body length (all integers unsigned big
+endian). Requests are `OPEN(1)` (start block, block count, then the UTF-8
+image name; 1–16,384 blocks), `CREDIT(2)` (a positive four-byte grant of
+DATA frames; unused credit never exceeds the blocks owed) and
+`CANCEL(3)` (empty body). Responses reuse the header and request number:
+`OPENED(129)`, `END(131)` and `CANCEL_ACK(132)` have empty bodies,
+`DATA(130)` carries a four-byte logical block number plus a full 4 KiB
+block, and `ERROR(255)` carries an ASCII error word
+(`bad_request`, `busy`, `read_error`). DATA is only sent against credit,
+strictly in logical block order, and a block corrupt either when the
+version was fixed or at delivery ends the request with `read_error`.
+
+Each connection allows two active requests and the whole service four; a
+full `OPEN` answers `busy` without taking a slot. A successful `CANCEL`
+ends with `CANCEL_ACK` and frees the slot (frames already fully sent may
+arrive first); disconnecting releases every slot the connection held.
+Framing faults (bad magic/version or a declared body over 520 bytes)
+close only the offending connection, while other validity failures answer
+`bad_request` and leave healthy requests untouched. A blocked reader
+bounds its own buffering, so other connections' short reads never stall;
+four concurrent maximum-range reads keep the service process's added RSS
+under 32 MiB and add no service temp files. Ordinary edits, sealing and
+the `view()` snapshot behaviour are unchanged.
+
