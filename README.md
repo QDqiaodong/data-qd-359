@@ -87,3 +87,60 @@ four concurrent maximum-range reads keep the service process's added RSS
 under 32 MiB and add no service temp files. Ordinary edits, sealing and
 the `view()` snapshot behaviour are unchanged.
 
+## Cross-site exchange packs (`pack_exchange` / `read_exchange` /
+`install_exchange`)
+
+Two repair stations can exchange several sealed images as one
+content-deduplicated package. `ImageStore.pack_exchange(names, put)`
+takes 1–4 distinct sealed image names (repository naming and 4 KiB block
+semantics; geometry at most 8,192 blocks) and calls the one-shot external
+medium `put(part, data)` for every distinct non-zero 4 KiB content: the
+same content shared by any number of volumes is delivered once. `part`
+values are unique contiguous non-negative integers; each `data` is
+1–32,768 bytes (whole blocks concatenated, at most eight per piece); at
+most 8,192 pieces are sent. Every source payload is SHA-256 verified
+before the medium is touched, so a corrupt source sends no pieces; invalid
+arguments, an unreadable source or an `OSError` rejection from `put`
+raise `ImageError` and no catalog is returned (pieces already accepted
+are orphaned and stay with the caller). The successful return is a
+catalog `bytes` object of at most 4 MiB describing the volumes, their
+holes and each content's digest plus its `(part, offset)` placement. For
+the acceptance fixture of four 8,192-block volumes sharing 4,096
+contents and adding 1,024 unique contents each (8,192 distinct
+incompressible blocks), all pieces plus the catalog total about
+32.5 MiB (limit 36 MiB).
+
+`disk_forks.read_exchange(catalog, get, name, start, count)` opens no
+repository. `get(part)` returns the bytes actually received for a piece
+or `None` when it is missing; pieces may also be truncated or
+equal-length miswritten while the catalog channel stays intact. It reads
+1–8 consecutive logical blocks and returns a tuple in block order: a
+verified non-zero block is its full 4 KiB, a hole is all zeroes, and a
+non-zero block is `None` only when every available placement fails
+hash verification. A fault in one piece never affects positions backed
+by other pieces; restoring the healthy medium and calling again returns
+the correct bytes. One call issues at most 16 `get` calls and receives at
+most 512 KiB (re-fetches counted; pieces are cached per call, and the
+packing layout needs at most eight 32 KiB fetches for eight blocks).
+Unknown volumes, out-of-range ranges and illegal parameters raise
+`ImageError`.
+
+`ImageStore.install_exchange(catalog, get, name, target)` installs one
+catalog volume as a new **sealed** image in the receiving repository and
+returns its logical block count; the receiver geometry must equal the
+catalog geometry. Every block of the selected volume is fetched and
+verified first; if any referenced non-zero block cannot be verified it
+raises `ImageError` containing `incomplete volume` and creates no target,
+while pieces needed only by other catalog volumes are never fetched. The
+target image, content blobs and mappings are committed in one transaction
+only after all verification succeeds, so the target name is unreadable
+until then and the long `get()` wait holds no SQLite connection or lock
+— other processes can commit ordinary edits meanwhile. If another actor
+creates the same target name first, the install raises `ImageError` and
+leaves that image intact. A failed install can be retried after the
+medium is replenished; ordinary reads, edits and sealed read-only access
+keep working throughout. `test_exchange.py` and the standalone
+`acceptance_exchange.py` exercise the full scenario including the
+36 MiB budget, miswrite/truncate pinpointing, the paused-install
+subprocess edit, the same-name race and replenish-and-retry.
+

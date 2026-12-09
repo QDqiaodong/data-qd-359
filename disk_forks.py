@@ -1447,6 +1447,260 @@ class ImageStore:
             on_event('committed')
         return ('applied', changed_blocks)
 
+    # ------------------------------------------------------------------
+    # Cross-site exchange packs (pack_exchange / install_exchange).
+    #
+    # The wire catalog and the module-level read_exchange() helper live in
+    # the exchange section at the bottom of this module; the globals they
+    # define are resolved when these methods run.
+    # ------------------------------------------------------------------
+
+    def pack_exchange(self, names, put):
+        """Pack 1..4 distinct sealed images into one shared exchange package.
+
+        Every distinct non-zero 4 KiB content referenced by the named
+        volumes is stored exactly once: identical contents shared by any
+        number of volumes occupy a single data piece.  Pieces are handed
+        to the one-shot external medium through ``put(part, data)`` where
+        ``part`` is a unique non-negative integer and ``data`` is 1..32768
+        bytes (whole 4 KiB blocks concatenated, at most eight blocks per
+        piece); at most ``EXCHANGE_MAX_PIECES`` pieces are ever sent.
+
+        All source payloads are verified against their SHA-256 identities
+        before the medium is touched, so a read failure sends no pieces.
+        A rejected ``put`` (it raises :class:`OSError`) is converted to
+        :class:`ImageError`; pieces already accepted by the medium are
+        orphaned and remain the caller's to dispose of, because the
+        medium is write-once and cannot be read back or replaced here.
+
+        On success returns the catalog bytes (at most 4 MiB) describing
+        the volumes, their holes and every verifiable content placement.
+        """
+        if isinstance(names, (str, bytes, bytearray)) or not hasattr(
+                names, '__iter__'):
+            raise ImageError(
+                'pack_exchange names must be 1..4 distinct image names')
+        try:
+            name_list = list(names)
+        except TypeError as exc:
+            raise ImageError(
+                'pack_exchange names must be an iterable of image names'
+            ) from exc
+        if not 1 <= len(name_list) <= EXCHANGE_MAX_VOLUMES:
+            raise ImageError(
+                f'pack_exchange requires 1..{EXCHANGE_MAX_VOLUMES} '
+                f'distinct image names, got {len(name_list)}')
+        for name in name_list:
+            validate_name(name)
+        if len(set(name_list)) != len(name_list):
+            raise ImageError('pack_exchange names must be distinct')
+        if not callable(put):
+            raise ImageError('pack_exchange put must be callable')
+
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            geometry = self.geometry(conn)
+            if (type(geometry) is not int
+                    or not 1 <= geometry <= EXCHANGE_MAX_GEOMETRY):
+                raise ImageError(
+                    f'exchange pack supports geometry 1..'
+                    f'{EXCHANGE_MAX_GEOMETRY} 4 KiB blocks; repository '
+                    f'geometry is {geometry}')
+
+            # Capture each volume's block -> digest map.  None marks an
+            # implicit hole; the exchange content id is assigned later in
+            # first-seen order (scanning volumes in request order and
+            # blocks ascending), which also keeps a queried range's
+            # contents clustered in few pieces.
+            volume_maps = []
+            digest_order = []
+            seen_digests = {}
+            for name in name_list:
+                identifier, sealed = image_id(conn, name)
+                if not sealed:
+                    raise ImageError(
+                        f'image {name!r} is not sealed; only sealed images '
+                        f'can be packed for exchange')
+                block_map = [None] * geometry
+                rows = conn.execute(
+                    'SELECT block, digest FROM mapping WHERE image=? '
+                    'ORDER BY block', (identifier,)).fetchall()
+                for block, digest in rows:
+                    if type(block) is not int or not 0 <= block < geometry:
+                        raise ImageError(
+                            'exchange catalog: mapping block lies outside '
+                            'the repository geometry')
+                    if block_map[block] is not None:
+                        # The PRIMARY KEY (image, block) makes this
+                        # unreachable; keep the check defensive.
+                        raise ImageError(
+                            'exchange catalog: duplicate mapping block')
+                    block_map[block] = digest
+                    if digest not in seen_digests:
+                        seen_digests[digest] = len(digest_order)
+                        digest_order.append(digest)
+                volume_maps.append((name, block_map))
+
+            # Verify every distinct source payload before delivering a
+            # single byte to the external medium.  A missing blob row or
+            # a checksum mismatch aborts here with "block checksum".
+            contents = {}
+            for digest in digest_order:
+                row = conn.execute(
+                    'SELECT data FROM blob WHERE digest=?',
+                    (digest,)).fetchone()
+                if row is None:
+                    raise block_checksum_error()
+                data = row[0]
+                verify_payload(digest, data)
+                if len(data) != BLOCK_SIZE:
+                    raise block_checksum_error()
+                contents[digest] = data
+        finally:
+            conn.close()
+
+        content_ids = {digest: index
+                       for index, digest in enumerate(digest_order)}
+
+        # Pack at most EXCHANGE_BLOCKS_PER_PIECE whole 4 KiB blocks into
+        # each part (=> <= 32768 bytes per put).  Part ids are contiguous
+        # non-negative integers and unique by construction.
+        piece_payloads = []
+        placements_by_cid = [[] for _ in digest_order]
+        part_lengths = {}
+        for first in range(0, len(digest_order),
+                           EXCHANGE_BLOCKS_PER_PIECE):
+            group = digest_order[
+                first:first + EXCHANGE_BLOCKS_PER_PIECE]
+            part_id = len(piece_payloads)
+            payload = b''.join(contents[digest] for digest in group)
+            if not 1 <= len(payload) <= EXCHANGE_MAX_PIECE_BYTES:
+                raise ImageError('exchange piece violates size limits')
+            piece_payloads.append((part_id, payload))
+            part_lengths[part_id] = len(payload)
+            for within, digest in enumerate(group):
+                cid = content_ids[digest]
+                placements_by_cid[cid].append(
+                    (part_id, within * BLOCK_SIZE))
+
+        # Piece payloads now own the delivered bytes; release the source
+        # payload dictionary before the (possibly slow) one-shot puts.
+        del contents
+
+        if len(piece_payloads) > EXCHANGE_MAX_PIECES:
+            raise ImageError(
+                f'exchange pack requires more than {EXCHANGE_MAX_PIECES} '
+                f'data pieces')
+
+        content_table = [
+            (digest, tuple(placements_by_cid[cid]))
+            for cid, digest in enumerate(digest_order)
+        ]
+        catalog_maps = [
+            (name, [EXCHANGE_HOLE if digest is None
+                    else content_ids[digest] for digest in block_map])
+            for name, block_map in volume_maps
+        ]
+        catalog = encode_exchange_catalog(
+            geometry, catalog_maps, content_table, part_lengths)
+        if len(catalog) > EXCHANGE_CATALOG_MAX_BYTES:
+            raise ImageError(
+                f'exchange catalog exceeds '
+                f'{EXCHANGE_CATALOG_MAX_BYTES} bytes: {len(catalog)}')
+
+        # Deliver to the write-once medium only after the complete catalog
+        # is assembled.  An OSError is the medium's rejection signal; the
+        # catalog is never returned on failure.
+        for part_id, payload in piece_payloads:
+            try:
+                put(part_id, payload)
+            except OSError as exc:
+                raise ImageError(
+                    f'exchange medium rejected data part {part_id}: '
+                    f'{exc}') from exc
+        return catalog
+
+    def install_exchange(self, catalog, get, name, target):
+        """Install one catalog volume as a new sealed image in this repo.
+
+        All blocks of the selected volume are fetched through ``get`` and
+        verified against their catalog SHA-256 identities before anything
+        is written.  If any referenced non-zero block cannot be verified
+        (a missing, truncated or miswritten part), :class:`ImageError`
+        containing ``incomplete volume`` is raised and no target image is
+        created; pieces belonging only to other catalog volumes are never
+        fetched, so their faults do not block installation.  The receiver
+        geometry must equal the catalog geometry.
+
+        The target image, its blobs and mappings are committed in one
+        transaction after every verification succeeds, so readers can never
+        observe a half-installed target and a concurrent creator of the
+        same target name wins (the install raises :class:`ImageError` and
+        leaves the existing image untouched).  A failed install can be
+        retried after the medium is replenished.  Returns the logical
+        block count.
+        """
+        cat = decode_exchange_catalog(catalog)
+        if not callable(get):
+            raise ImageError('install_exchange get must be callable')
+        if type(name) is not str:
+            raise ImageError('invalid exchange volume name')
+        validate_name(target)
+        block_map = cat.volumes.get(name)
+        if block_map is None:
+            raise ImageError(f'unknown exchange volume: {name}')
+
+        # Geometry is fixed for a repository's lifetime; check it with a
+        # short connection that is closed before any medium fetch so the
+        # potentially long get() wait holds no SQLite lock or snapshot.
+        conn = self.connect()
+        try:
+            self.ensure_schema(conn)
+            geometry = self.geometry(conn)
+        finally:
+            conn.close()
+        if type(geometry) is not int or geometry != cat.geometry:
+            raise ImageError(
+                f'exchange volume geometry {cat.geometry} blocks does not '
+                f'match this repository geometry {geometry}')
+
+        # Fetch and verify every content the selected volume references.
+        # No database connection or transaction is held during the
+        # external waits, so other processes can commit ordinary edits.
+        verified = _collect_exchange_volume(cat, get, block_map)
+
+        conn = self.connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                # The unique name insert is the claim on the target: a
+                # concurrent creator that committed first makes this raise
+                # ImageError('image already exists') and the rollback keeps
+                # their image and every one of its bytes intact.
+                target_id = new_image(conn, target, True)
+                for cid, data in verified.items():
+                    digest = cat.contents[cid][0]
+                    conn.execute(
+                        'INSERT OR IGNORE INTO blob(digest, data) '
+                        'VALUES (?,?)', (digest, data))
+                mappings = [
+                    (target_id, block, cat.contents[cid][0])
+                    for block, cid in enumerate(block_map)
+                    if cid != EXCHANGE_HOLE
+                ]
+                conn.executemany(
+                    'INSERT INTO mapping(image, block, digest) '
+                    'VALUES (?,?,?)', mappings)
+                conn.execute('COMMIT')
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+        return cat.geometry
+
 
 # ----------------------------------------------------------------------
 # Online read service over a Unix-domain stream socket.
@@ -2158,3 +2412,363 @@ def serve_reads(store_path, socket_path):
     finally:
         server.close()
     return server
+
+
+# ----------------------------------------------------------------------
+# Cross-site exchange package protocol.
+#
+# Catalog binary layout (all integers unsigned big endian):
+#   magic        8s  b'IMGXCHG1'
+#   version      H   = 1
+#   block_size   I   = 4096
+#   geometry     I   logical blocks per volume (<= 8192)
+#   volume_count H   (1..4)
+#   per volume:
+#     name_len   H, name UTF-8
+#     geometry x I  content id, or EXCHANGE_HOLE (0xffffffff) for a hole
+#   content_count I
+#   per content:
+#     digest     32s SHA-256 identity of the full 4 KiB block
+#     placement_count H
+#     per placement: part I, offset I (byte start inside that part)
+#   part_count I
+#   per part: part I, length I (actual packed byte length, 1..32768)
+#
+# The catalog travels over an independent intact channel and is at most
+# 4 MiB; data pieces are the only medium assumed to lose, truncate or
+# miswrite bytes.  A content may list several placements (copies); the
+# reader tries every available placement and accepts the first whose
+# extracted 4 KiB re-hashes to the catalog identity.
+# ----------------------------------------------------------------------
+EXCHANGE_MAGIC = b'IMGXCHG1'
+EXCHANGE_VERSION = 1
+EXCHANGE_MAX_VOLUMES = 4
+EXCHANGE_MAX_GEOMETRY = 8192
+EXCHANGE_READ_MAX_BLOCKS = 8
+EXCHANGE_MAX_PIECE_BYTES = 32768
+EXCHANGE_MAX_PIECES = 8192
+EXCHANGE_CATALOG_MAX_BYTES = 4 * 1024 * 1024
+EXCHANGE_READ_MAX_GETS = 16
+EXCHANGE_READ_MAX_BYTES = 512 * 1024
+EXCHANGE_HOLE = 0xFFFFFFFF
+EXCHANGE_BLOCKS_PER_PIECE = EXCHANGE_MAX_PIECE_BYTES // BLOCK_SIZE
+assert len(EXCHANGE_MAGIC) == 8 and EXCHANGE_BLOCKS_PER_PIECE == 8
+_EXCHANGE_HEADER = struct.Struct('>HII')
+_EXCHANGE_U16 = struct.Struct('>H')
+_EXCHANGE_U32 = struct.Struct('>I')
+
+
+class ExchangeCatalog:
+    """Parsed exchange catalog.
+
+    ``volumes`` maps a UTF-8 volume name to a list of ``geometry`` content
+    ids (or :data:`EXCHANGE_HOLE`).  ``contents[cid]`` is
+    ``(digest, ((part, offset), ...))`` and ``parts`` maps part id to its
+    expected packed length.
+    """
+
+    __slots__ = ('geometry', 'volumes', 'contents', 'parts')
+
+    def __init__(self, geometry, volumes, contents, parts):
+        self.geometry = geometry
+        self.volumes = volumes
+        self.contents = contents
+        self.parts = parts
+
+
+class _CatalogCursor:
+    def __init__(self, raw):
+        self.raw = raw
+        self.pos = 0
+
+    def take(self, size):
+        if size < 0 or self.pos + size > len(self.raw):
+            raise ImageError('exchange catalog is corrupt: truncated')
+        chunk = self.raw[self.pos:self.pos + size]
+        self.pos += size
+        return chunk
+
+    def u16(self):
+        return _EXCHANGE_U16.unpack(self.take(2))[0]
+
+    def u32(self):
+        return _EXCHANGE_U32.unpack(self.take(4))[0]
+
+
+def encode_exchange_catalog(geometry, volume_maps, contents, part_lengths):
+    """Serialise an exchange catalog (see the layout above)."""
+    out = bytearray()
+    out += EXCHANGE_MAGIC
+    out += _EXCHANGE_HEADER.pack(EXCHANGE_VERSION, BLOCK_SIZE, geometry)
+    out += _EXCHANGE_U16.pack(len(volume_maps))
+    for name, block_map in volume_maps:
+        name_bytes = name.encode('utf-8')
+        if not 1 <= len(name_bytes) <= 128 or b'\x00' in name_bytes:
+            raise ImageError('invalid exchange volume name')
+        out += _EXCHANGE_U16.pack(len(name_bytes))
+        out += name_bytes
+        for cid in block_map:
+            out += _EXCHANGE_U32.pack(cid)
+    out += _EXCHANGE_U32.pack(len(contents))
+    for digest, placements in contents:
+        if len(digest) != DIGEST_SIZE or not placements:
+            raise ImageError('exchange catalog: bad content entry')
+        out += digest
+        out += _EXCHANGE_U16.pack(len(placements))
+        for part, offset in placements:
+            out += _EXCHANGE_U32.pack(part)
+            out += _EXCHANGE_U32.pack(offset)
+    out += _EXCHANGE_U32.pack(len(part_lengths))
+    for part, length in part_lengths.items():
+        out += _EXCHANGE_U32.pack(part)
+        out += _EXCHANGE_U32.pack(length)
+    return bytes(out)
+
+
+def decode_exchange_catalog(catalog):
+    """Parse and fully cross-validate a catalog bytes object.
+
+    Every structural problem raises :class:`ImageError`; callers never see
+    :class:`struct.error` or :class:`IndexError` from a malformed catalog.
+    """
+    if isinstance(catalog, bytes):
+        raw = catalog
+    elif isinstance(catalog, (bytearray, memoryview)):
+        raw = bytes(catalog)
+    else:
+        raise ImageError('invalid exchange catalog')
+
+    minimum = len(EXCHANGE_MAGIC) + _EXCHANGE_HEADER.size + 2
+    if len(raw) < minimum:
+        raise ImageError('exchange catalog is corrupt: too short')
+    cursor = _CatalogCursor(raw)
+    if cursor.take(len(EXCHANGE_MAGIC)) != EXCHANGE_MAGIC:
+        raise ImageError('exchange catalog is corrupt: bad magic')
+    version, block_size, geometry = _EXCHANGE_HEADER.unpack(cursor.take(
+        _EXCHANGE_HEADER.size))
+    if version != EXCHANGE_VERSION or block_size != BLOCK_SIZE:
+        raise ImageError('exchange catalog is corrupt: unsupported version')
+    if (type(geometry) is not int
+            or not 1 <= geometry <= EXCHANGE_MAX_GEOMETRY):
+        raise ImageError('exchange catalog is corrupt: bad geometry')
+
+    volume_count = cursor.u16()
+    if not 1 <= volume_count <= EXCHANGE_MAX_VOLUMES:
+        raise ImageError('exchange catalog is corrupt: bad volume count')
+    volumes = {}
+    for _ in range(volume_count):
+        name_len = cursor.u16()
+        if not 1 <= name_len <= 128:
+            raise ImageError('exchange catalog is corrupt: bad volume name '
+                             'length')
+        try:
+            name = cursor.take(name_len).decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ImageError(
+                'exchange catalog is corrupt: bad volume name') from exc
+        if '\x00' in name or name in volumes:
+            raise ImageError('exchange catalog is corrupt: duplicate or '
+                             'invalid volume name')
+        block_map = [cursor.u32() for _ in range(geometry)]
+        volumes[name] = block_map
+
+    content_count = cursor.u32()
+    max_contents = EXCHANGE_MAX_VOLUMES * EXCHANGE_MAX_GEOMETRY
+    if content_count > max_contents:
+        raise ImageError('exchange catalog is corrupt: too many contents')
+    contents = []
+    for _ in range(content_count):
+        digest = cursor.take(DIGEST_SIZE)
+        placement_count = cursor.u16()
+        if not 1 <= placement_count <= 16:
+            raise ImageError('exchange catalog is corrupt: bad placement '
+                             'count')
+        placements = tuple((cursor.u32(), cursor.u32())
+                           for _ in range(placement_count))
+        contents.append((digest, placements))
+
+    part_count = cursor.u32()
+    if part_count > EXCHANGE_MAX_PIECES:
+        raise ImageError('exchange catalog is corrupt: too many parts')
+    parts = {}
+    for _ in range(part_count):
+        part = cursor.u32()
+        length = cursor.u32()
+        if not 1 <= length <= EXCHANGE_MAX_PIECE_BYTES:
+            raise ImageError('exchange catalog is corrupt: bad part length')
+        if part in parts:
+            raise ImageError('exchange catalog is corrupt: duplicate part')
+        parts[part] = length
+
+    if cursor.pos != len(raw):
+        raise ImageError('exchange catalog is corrupt: trailing bytes')
+
+    # Cross-reference every logical block and every placement.
+    for block_map in volumes.values():
+        for cid in block_map:
+            if cid != EXCHANGE_HOLE and cid >= content_count:
+                raise ImageError(
+                    'exchange catalog is corrupt: block references an '
+                    'unknown content')
+    for cid, (_digest, placements) in enumerate(contents):
+        seen_parts = set()
+        for part, offset in placements:
+            if part not in parts:
+                raise ImageError(
+                    'exchange catalog is corrupt: placement references an '
+                    'unknown part')
+            if offset % BLOCK_SIZE != 0:
+                raise ImageError(
+                    'exchange catalog is corrupt: unaligned placement')
+            if offset + BLOCK_SIZE > parts[part]:
+                raise ImageError(
+                    'exchange catalog is corrupt: placement runs past the '
+                    'end of its part')
+            if part in seen_parts:
+                raise ImageError(
+                    'exchange catalog is corrupt: duplicate placement')
+            seen_parts.add(part)
+    return ExchangeCatalog(geometry, volumes, contents, parts)
+
+
+class _ExchangePieceFetcher:
+    """Cache one ``get`` result per part and count the receive budget.
+
+    A part is fetched at most once per logical read/install call, so a
+    query of at most eight blocks (each backed by one placement in a
+    pack produced here) never issues more than eight gets or receives
+    more than eight full 32 KiB pieces.
+    """
+
+    _MISSING = object()
+
+    def __init__(self, get, max_calls=None, max_bytes=None):
+        self.get = get
+        self.max_calls = max_calls
+        self.max_bytes = max_bytes
+        self.cache = {}
+        self.calls = 0
+        self.bytes_received = 0
+
+    def fetch(self, part):
+        cached = self.cache.get(part, self._MISSING)
+        if cached is not self._MISSING:
+            return cached
+        if self.max_calls is not None and self.calls >= self.max_calls:
+            raise ImageError(
+                f'exchange read exceeded the {EXCHANGE_READ_MAX_GETS} '
+                f'get-call budget')
+        self.calls += 1
+        data = self.get(part)
+        if data is None:
+            normalized = None
+        elif isinstance(data, bytes):
+            normalized = data
+        elif isinstance(data, (bytearray, memoryview)):
+            normalized = bytes(data)
+        else:
+            raise ImageError(
+                'exchange get(part) must return bytes or None')
+        if normalized is not None:
+            self.bytes_received += len(normalized)
+            if (self.max_bytes is not None
+                    and self.bytes_received > self.max_bytes):
+                raise ImageError(
+                    f'exchange read exceeded the '
+                    f'{EXCHANGE_READ_MAX_BYTES} received-byte budget')
+        self.cache[part] = normalized
+        return normalized
+
+
+def _verify_exchange_content(cat, cid, fetcher):
+    """Return the verified 4 KiB block for ``cid`` or ``None``.
+
+    Every listed placement (available copy) is tried in order; a missing
+    part, a short slice or a digest mismatch simply moves to the next
+    copy.  Returns ``None`` only when no available copy verifies.
+    """
+    digest, placements = cat.contents[cid]
+    for part, offset in placements:
+        piece = fetcher.fetch(part)
+        if piece is None:
+            continue
+        block = piece[offset:offset + BLOCK_SIZE]
+        if (len(block) == BLOCK_SIZE
+                and digest_of(block) == digest):
+            return bytes(block)
+    return None
+
+
+def _collect_exchange_volume(cat, get, block_map):
+    """Fetch and verify every distinct content of one catalog volume.
+
+    Returns ``{content_id: verified_block_bytes}``.  Raises
+    :class:`ImageError` containing ``incomplete volume`` when any
+    referenced non-zero content has no verifiable copy.
+    """
+    needed = []
+    seen = set()
+    for cid in block_map:
+        if cid != EXCHANGE_HOLE and cid not in seen:
+            seen.add(cid)
+            needed.append(cid)
+    fetcher = _ExchangePieceFetcher(get)
+    verified = {}
+    failed = []
+    for cid in needed:
+        block = _verify_exchange_content(cat, cid, fetcher)
+        if block is None:
+            failed.append(cid)
+        else:
+            verified[cid] = block
+    if failed:
+        raise ImageError(
+            f'incomplete volume: {len(failed)} of {len(needed)} non-zero '
+            f'content block(s) could not be verified from the exchange '
+            f'medium (failed content ids: {failed[:8]}'
+            f'{"..." if len(failed) > 8 else ""})')
+    return verified
+
+
+def read_exchange(catalog, get, name, start, count):
+    """Read 1..8 consecutive logical blocks of a catalog volume.
+
+    No source repository is opened.  ``get(part)`` returns the bytes
+    actually received for a data piece (or ``None`` when the part is
+    missing).  Returns a tuple of ``count`` entries in ascending block
+    order: a verified non-zero block is its full 4 KiB of bytes, a hole
+    is :data:`disk_forks.ZERO`, and a non-zero block for which every
+    available placement fails verification is ``None``.  Failures in
+    unrelated pieces never affect verifiable positions.
+
+    At most :data:`EXCHANGE_READ_MAX_GETS` ``get`` calls and
+    :data:`EXCHANGE_READ_MAX_BYTES` received bytes (re-fetches counted)
+    are used per call.  Unknown volumes, out-of-range ranges and illegal
+    parameters raise :class:`ImageError`.  Restoring a healthy medium and
+    calling again returns the correct blocks.
+    """
+    cat = decode_exchange_catalog(catalog)
+    if not callable(get):
+        raise ImageError('read_exchange get must be callable')
+    if type(name) is not str:
+        raise ImageError('invalid exchange volume name')
+    block_map = cat.volumes.get(name)
+    if block_map is None:
+        raise ImageError(f'unknown exchange volume: {name}')
+    check_range(cat.geometry, start, count)
+    if count > EXCHANGE_READ_MAX_BLOCKS:
+        raise ImageError(
+            f'read_exchange supports at most '
+            f'{EXCHANGE_READ_MAX_BLOCKS} consecutive blocks per call')
+
+    fetcher = _ExchangePieceFetcher(
+        get, max_calls=EXCHANGE_READ_MAX_GETS,
+        max_bytes=EXCHANGE_READ_MAX_BYTES)
+    result = []
+    for index in range(count):
+        cid = block_map[start + index]
+        if cid == EXCHANGE_HOLE:
+            result.append(ZERO)
+        else:
+            result.append(_verify_exchange_content(cat, cid, fetcher))
+    return tuple(result)
